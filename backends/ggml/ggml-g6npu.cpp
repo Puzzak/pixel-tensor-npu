@@ -22,6 +22,10 @@
 //                y = FC(x, w) + acc and the tile loop (kernels/tile4_loop/tile4_cave.s) accumulates the K slices on the NPU.
 //   FLASH_ATTN_EXT  G6NPU_ATTN=1: attention over an int8 mirror of the KV cache on the NPU (ggml-g6npu-attn.inc).
 // Everything else (norms, conv1d, router, KV cache, short-context attention) stays on llama.cpp's CPU backend.
+// Also: G6NPU_T4_XMAX (int4 tiles: rows above it are pre-scaled by a power of two against fp16 overflow, 1024; rows still non-finite
+// are re-run with more headroom), G6NPU_T8_MATCH=<regex> (those weights use int8 tiles even with int4 tiles available),
+// G6NPU_ONESHOT=1 (free each packed weight after its single use: a one-pass encoder holds ~one layer on the NPU),
+// G6NPU_PACK_CACHE_MIN_FREE_MB (free-disk margin for pack-cache writes, 4096; int4 = <key>.g6t4, int8 tiles = <key>.g6t8).
 // Env: G6NPU_KERNELS (template dir), G6NPU_EXPERTS=rot, G6NPU_DISABLE=1, G6NPU_VERBOSE=1, G6NPU_UCLAMP_MIN (850; 0 = off), G6NPU_MAX_SLICES (4), G6NPU_IDLE_MS (wake-lock
 // release after idle, default 500). Needs root (NPU device) and LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 first.
 #include "ggml-g6npu.h"
@@ -37,6 +41,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <regex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -93,6 +98,7 @@ struct state {
     std::vector<tpl_tile4> tiles4; g6_buf * t4in0 = nullptr, * t4in1 = nullptr, * t4out = nullptr; float d1[2048];
     size_t t4zb = 0; double t4[2][3] = {}; long t4n[2] = {};   // zero block bytes in t4in0; prof [decode, batch][host in, NPU, host out], calls
     int pc_hit = 0, pc_miss = 0; double pc_read_mb = 0, pc_write_ms = 0;   // packed-tile disk cache: hits, misses, MB read, ms writing
+    long t4_scaled = 0, t4_redo = 0;                                  // tile4 rows pre-scaled for fp16 range (G6NPU_T4_XMAX) / re-run
     void * t4prep = nullptr, * t4prep_g = nullptr, * t4last = nullptr; g6_buf * t4prep_b[3] = {};   // next tile4 request built ahead
     std::unordered_map<void *, void *> t4succ; long t4prep_hit = 0, t4prep_miss = 0;                 // graph -> graph that followed it
     tpl_ex ex;
@@ -185,6 +191,10 @@ const pack_cache_cfg & pack_cache() {
     return c;
 }
 struct t4hdr { char magic[8]; uint32_t N, K, TK, Q, P, recipe; uint64_t tws, key; };
+template <class F> void par_for(int n, F f);
+double cache_margin() {   // free disk left after a cache write (G6NPU_PACK_CACHE_MIN_FREE_MB, default 4096 MB)
+    static const double m = (getenv("G6NPU_PACK_CACHE_MIN_FREE_MB") ? atof(getenv("G6NPU_PACK_CACHE_MIN_FREE_MB")) : 4096.0) * 1048576.0; return m;
+}
 bool rw_all(int fd, char * p, size_t n, off_t off, bool wr) {
     while (n) {
         const ssize_t r = wr ? pwrite(fd, p, n, off) : pread(fd, p, n, off);
@@ -289,6 +299,7 @@ bool init_state() {
         fprintf(stderr, "[g6npu] prof: mul_mat %.1f ms, all calls %ld, pack %.0f ms\n", st.t_mm, st.n_calls, st.t_pack);
         if (st.n_chain) fprintf(stderr, "[g6npu] prof chain: %ld command lists, host-in %.1f ms, npu %.1f ms, host-out %.1f ms (tail: %ld, npu %.1f ms)\n", st.n_chain, st.t_chain[0], st.t_chain[1], st.t_chain[2], st.n_tail, st.t_tail);
         if (st.t4prep_hit || st.t4prep_miss) fprintf(stderr, "[g6npu] prof tile4 prepared requests: %ld used, %ld discarded\n", st.t4prep_hit, st.t4prep_miss);
+        if (st.t4_scaled) fprintf(stderr, "[g6npu] prof tile4: %ld token rows pre-scaled into fp16 range (G6NPU_T4_XMAX), %ld re-run after overflow\n", st.t4_scaled, st.t4_redo);
         if (st.pc_hit || st.pc_miss) fprintf(stderr, "[g6npu] prof pack cache: %d hits (%.0f MB read), %d misses (%.0f ms writing)\n", st.pc_hit, st.pc_read_mb, st.pc_miss, st.pc_write_ms); });
     GGML_LOG_INFO("g6npu: Tensor G6 NPU ready: %zu FC templates, experts %s (%s)\n", s.fcs.size(),
                   s.experts ? (s.ex_loop ? "on (rotated, looped)" : "on (rotated)") : "off", kd.c_str());
@@ -332,16 +343,52 @@ packed_fc * pack_tiled(const std::vector<const ggml_tensor *> & ws, int N, int K
     auto * p = new packed_fc; p->N = N; p->K = K; p->slices = 1; p->nt = N; p->tiled = true;
     p->Q = (N + T - 1) / T; p->P = (K + T - 1) / T; p->tws = g6_pack_i8_size(T, T, 64);
     g6_buf * all = g6_alloc(s.dev, p->tws * p->Q * p->P); GGML_ASSERT(all && "g6npu: tile weight buffer");
-    std::vector<float> fw((size_t) T * K); std::vector<int8_t> q((size_t) T * K), tq((size_t) T * T); std::vector<float> sc(T);
-    for (int qi = 0; qi < p->Q; ++qi) {
-        const int r0 = qi * T, nr = std::min(T, N - r0);
-        group_rows_to_float(ws, r0, nr, fw.data());
-        g6_quant_i8_rows(fw.data(), nr, K, q.data(), sc.data());
-        for (int r = nr; r < T; ++r) sc[r] = 1.0f;
-        for (int pi = 0; pi < p->P; ++pi) {
-            const int c0 = pi * T, nc = std::min(T, K - c0); std::fill(tq.begin(), tq.end(), 0);
-            for (int r = 0; r < nr; ++r) memcpy(tq.data() + (size_t) r * T, q.data() + (size_t) r * K + c0, nc);
-            g6_pack_i8((char *) all->host + (size_t) (qi * p->P + pi) * p->tws, tq.data(), sc.data(), T, T, 64, 1.0f / 127.0f);
+    // disk cache <key>.g6t8 (same key recipe as the int4 tiles): a hit = parallel pread instead of ~25 s of CPU packing for an 8B model
+    const size_t bytes = p->tws * p->Q * p->P; const pack_cache_cfg & pc = pack_cache(); std::string path;
+    t4hdr hd = {}; memcpy(hd.magic, "G6T8C001", 8); hd.N = N; hd.K = K; hd.TK = T; hd.Q = p->Q; hd.P = p->P; hd.recipe = PACK_RECIPE; hd.tws = p->tws;
+    if (!pc.dir.empty()) {
+        uint64_t key = fnv(0xcbf29ce484222325ULL, &hd, sizeof hd);
+        for (const ggml_tensor * w : ws) {
+            const size_t nb = ggml_nbytes(w), blk = std::min<size_t>(4096, nb);
+            key = fnv(key, w->name, strlen(w->name)); key = fnv(key, w->ne, sizeof w->ne); key = fnv(key, &w->type, sizeof w->type); key = fnv(key, &nb, sizeof nb);
+            for (int i = 0; i < 16; ++i) key = fnv(key, (const char *) w->data + (size_t) ((double) (nb - blk) * i / 15), blk);
+        }
+        hd.key = key; char name[32]; snprintf(name, sizeof name, "/%016llx.g6t8", (unsigned long long) key); path = pc.dir + name;
+    }
+    bool hit = false;
+    if (!path.empty()) {
+        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); struct stat st; t4hdr fh;
+        if (fd >= 0 && fstat(fd, &st) == 0 && (size_t) st.st_size == sizeof fh + bytes && rw_all(fd, (char *) &fh, sizeof fh, 0, false) && !memcmp(&fh, &hd, sizeof fh)) {
+            std::atomic<bool> good{true}; char * dst = (char *) all->host;
+            par_for(p->Q * p->P, [&](int t) { if (!rw_all(fd, dst + (size_t) t * p->tws, p->tws, (off_t) (sizeof fh + (size_t) t * p->tws), false)) good = false; });
+            hit = good; posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            if (hit) { s.pc_hit++; s.pc_read_mb += bytes / 1048576.0; }
+        }
+        if (fd >= 0) close(fd);
+    }
+    if (!hit) {
+        par_for(p->Q, [&](int qi) {                                  // one 1024-row band per work item
+            std::vector<float> fw((size_t) T * K); std::vector<int8_t> q((size_t) T * K), tq((size_t) T * T); std::vector<float> sc(T);
+            const int r0 = qi * T, nr = std::min(T, N - r0);
+            group_rows_to_float(ws, r0, nr, fw.data());
+            g6_quant_i8_rows(fw.data(), nr, K, q.data(), sc.data());
+            for (int r = nr; r < T; ++r) sc[r] = 1.0f;
+            for (int pi = 0; pi < p->P; ++pi) {
+                const int c0 = pi * T, nc = std::min(T, K - c0); std::fill(tq.begin(), tq.end(), 0);
+                for (int r = 0; r < nr; ++r) memcpy(tq.data() + (size_t) r * T, q.data() + (size_t) r * K + c0, nc);
+                g6_pack_i8((char *) all->host + (size_t) (qi * p->P + pi) * p->tws, tq.data(), sc.data(), T, T, 64, 1.0f / 127.0f);
+            }
+        });
+        if (!path.empty()) {
+            const double w0 = now_ms(); struct statvfs vf; static bool warned = false;
+            const bool room = statvfs(pc.dir.c_str(), &vf) == 0 && (double) vf.f_bavail * vf.f_frsize > bytes + cache_margin();
+            const std::string tmp = path + ".tmp" + std::to_string(getpid());
+            const int fd = room ? open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
+            bool ok = fd >= 0 && rw_all(fd, (char *) &hd, sizeof hd, 0, true) && rw_all(fd, (char *) all->host, bytes, sizeof hd, true);
+            if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ok = close(fd) == 0 && ok; }
+            if (ok && rename(tmp.c_str(), path.c_str()) == 0) { if (pc.uid != (uid_t) -1 && chown(path.c_str(), pc.uid, pc.gid) != 0) { /* stays root-owned */ } }
+            else { if (fd >= 0) unlink(tmp.c_str()); if (!warned) { warned = true; GGML_LOG_WARN("g6npu: pack cache write to %s failed (%s) — packing each load\n", pc.dir.c_str(), room ? "I/O" : "disk nearly full"); } }
+            s.pc_miss++; s.pc_write_ms += now_ms() - w0;
         }
     }
     g6_flush(all); p->p1.push_back(all); std::vector<fc_graph> gs;
@@ -480,7 +527,7 @@ bool pack_t4_into(const std::vector<const ggml_tensor *> & ws, int N, int K, int
         });
         if (!path.empty()) {                                       // write <key>.g6t4 via a temp file; skip when the disk is nearly full
             const double w0 = now_ms(); struct statvfs vf; static bool warned = false;
-            const bool room = statvfs(pc.dir.c_str(), &vf) == 0 && (double) vf.f_bavail * vf.f_frsize > bytes + 4.0e9;
+            const bool room = statvfs(pc.dir.c_str(), &vf) == 0 && (double) vf.f_bavail * vf.f_frsize > bytes + cache_margin();
             const std::string tmp = path + ".tmp" + std::to_string(getpid());
             const int fd = room ? open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
             bool ok = fd >= 0 && rw_all(fd, (char *) &hd, sizeof hd, 0, true) && rw_all(fd, dst, bytes, sizeof hd, true);
@@ -622,7 +669,13 @@ packed_fc * pack_fc_multi(const std::vector<const ggml_tensor *> & ws) {
     if (packed_fc * v = chain_view(ws)) return v;
     int N = 0; const int K = (int) w->ne[0]; for (auto * t : ws) { if ((int) t->ne[0] != K) return nullptr; N += (int) t->ne[1]; }
     const tpl_fc * t16 = find_fc(N, K, 16), * t128 = find_fc(N, K, 128);
-    if (!t16 || (ws.size() > 1 && t16->N != N)) return !s.tiles4.empty() ? pack_tiled4(ws, N, K) : s.tiles.empty() ? nullptr : pack_tiled(ws, N, K);   // groups need an exact template
+    if (!t16 || (ws.size() > 1 && t16->N != N)) {                                                                       // groups need an exact template
+        // G6NPU_T8_MATCH=<regex>: weights whose name matches use int8 tiles even when int4 tiles are available (accuracy-sensitive
+        // layers; the manifest then needs both "tile" and "tile4" lines)
+        static const char * t8m = getenv("G6NPU_T8_MATCH"); static const std::regex t8re(t8m ? t8m : "^$");
+        if (t8m && !s.tiles.empty()) for (auto * t : ws) if (std::regex_search(t->name, t8re)) return pack_tiled(ws, N, K);
+        return !s.tiles4.empty() ? pack_tiled4(ws, N, K) : s.tiles.empty() ? nullptr : pack_tiled(ws, N, K);
+    }
     double a = now_ms(); auto * p = new packed_fc; p->N = N; p->K = K; p->nt = t16->N; p->slices = N / t16->N;
     std::vector<float> fw((size_t) p->nt * K); std::vector<int8_t> q((size_t) p->nt * K); std::vector<float> sc(p->nt);
     for (int sl = 0; sl < p->slices; ++sl) {
@@ -760,15 +813,35 @@ void fc_compute_tiled4(packed_fc * p, const float * X, size_t xs_, int64_t M, fl
             cb[0] = Q; cb[1] = P; cb[2] = (uint32_t) p->tws; cb[3] = (uint32_t) bx; cb[4] = (uint32_t) bo;
             cb[5] = (uint32_t) zoff; cb[6] = (uint32_t) (bo * Q); cache_clean(cb, 32);
         }
+        // The tile programs take float activations and compute in fp16: a row with a huge entry (the "massive activation" tokens of
+        // Qwen-family models reach 1e4+ in the residual stream and more at the FFN down input) overflows to inf and the NaN spreads to
+        // every later token through attention. The FC is linear (y = W x, no bias), so such a row is scaled down here and its output
+        // scaled back up after the call; rows within G6NPU_T4_XMAX (default 1024) are untouched.
+        // The scale is a power of two (exact in floating point: a row that never overflowed gives the same result) and the limit is
+        // on the INPUT, but the overflow happens in the program's accumulation before the int4 row scale (measured, Qwen3-VL-8B
+        // layer 6 down: inputs scaled to max 1024 still gave inf, 128 and 16 did not), so any row whose output is still not finite
+        // is re-run with 256x more headroom (up to 3 times).
+        static const float xmax = getenv("G6NPU_T4_XMAX") ? (float) atof(getenv("G6NPU_T4_XMAX")) : 1024.0f;
+        float xs_t[256]; GGML_ASSERT(nt <= 256);
+        for (int64_t t = 0; t < nt; ++t) {
+            const float * xr = (const float *) ((const char *) X + (t0 + t) * xs_); float mx = 0;
+            for (int k = 0; k < K; ++k) mx = std::max(mx, std::fabs(xr[k]));
+            xs_t[t] = mx > xmax ? exp2f(ceilf(log2f(mx / xmax))) : 1.0f; if (xs_t[t] != 1.0f) s.t4_scaled++;
+        }
+        double h1 = 0, h2 = 0;
+        for (int attempt = 0; ; ++attempt) {
         for (int pi = 0; pi < P; ++pi) {
             const int c0 = pi * TK, nc = std::min(TK, K - c0); float * blk = (float *) ((char *) in0->host + 0x1000 + (size_t) pi * bx);
-            for (int64_t t = 0; t < nt; ++t) rot_slice((const float *) ((const char *) X + (t0 + t) * xs_) + c0, nc, TK, blk + (size_t) t * TK);
+            for (int64_t t = 0; t < nt; ++t) {
+                float * d = blk + (size_t) t * TK; rot_slice((const float *) ((const char *) X + (t0 + t) * xs_) + c0, nc, TK, d);
+                if (xs_t[t] != 1.0f) { const float r = 1.0f / xs_t[t]; for (int i = 0; i < TK; ++i) d[i] *= r; }
+            }
             cache_clean(blk, (size_t) nt * TK * 4);
         }
         if (full_sync) g6_flush(in0);
         cache_dsb();
         g6_buf * ins[2] = { in0, in1 };
-        const double h1 = now_ms();
+        h1 = now_ms();
         // requests are single-use: the one for this call may have been built while the NPU ran the previous call (prepare-ahead
         // along the graph sequence seen so far; decode repeats it every token). Opt-in, G6NPU_PREP=1: 7120 of 7125 decode requests
         // prepared ahead, same text, but no gain above run-to-run noise on Llama-3.2-3B (12-10: 78-91 ms/token either way).
@@ -792,13 +865,22 @@ void fc_compute_tiled4(packed_fc * p, const float * X, size_t xs_, int64_t M, fl
             }
         }
         GGML_ASSERT(g6_wait(rq) == 0);
-        const double h2 = now_ms();
+        h2 = now_ms();
         if (full_sync) g6_invalidate(out);
         else { for (int qi = 0; qi < Q; ++qi) cache_inval((const char *) out->host + (size_t) qi * bo, (size_t) nt * T * 4); cache_dsb(); }
         for (int64_t t = 0; t < nt; ++t) {
             float * y = (float *) ((char *) Y + (t0 + t) * ys);
             for (int qi = 0; qi < Q; ++qi) { const int n0 = qi * T, nn = std::min(T, N - n0);
-                memcpy(y + n0, (const float *) ((const char *) out->host + (size_t) qi * bo) + (size_t) t * T, (size_t) nn * 4); }
+                const float * o = (const float *) ((const char *) out->host + (size_t) qi * bo) + (size_t) t * T;
+                if (xs_t[t] == 1.0f) memcpy(y + n0, o, (size_t) nn * 4); else for (int j = 0; j < nn; ++j) y[n0 + j] = o[j] * xs_t[t]; }
+        }
+        bool redo = false;                                  // fp16 overflow left in a row: more headroom for that row, run again
+        for (int64_t t = 0; t < nt; ++t) {
+            const float * y = (const float *) ((const char *) Y + (t0 + t) * ys); bool bad = false;
+            for (int j = 0; j < N && !bad; ++j) bad = !std::isfinite(y[j]);
+            if (bad && attempt < 3) { xs_t[t] *= 256.0f; redo = true; s.t4_redo++; }
+        }
+        if (!redo) break;
         }
         const double h3 = now_ms(); const int b = M > 1; s.t4[b][0] += h1 - h0; s.t4[b][1] += h2 - h1; s.t4[b][2] += h3 - h2; s.t4n[b]++;
         t0 += nt;
@@ -874,6 +956,18 @@ void free_single_if_covered(const packed_fc * grp, const ggml_tensor * w) {
     for (g6_buf * b : p->p1) g6_buf_free(b);
     s.fc_cache.erase(it); G6LOG("freed the single copy of %s (group covers it)\n", w->name); delete p;
 }
+// G6NPU_ONESHOT=1: free a packed weight right after its last use in a graph that runs once (a prompt encoder's single
+// forward pass): its NPU copy and graphs go away, so the model's NPU footprint is ~one layer instead of all weights and another
+// NPU job (image blocks) can register at the same time. A later use repacks (from the disk cache when it is on).
+bool oneshot() { static const bool o = getenv("G6NPU_ONESHOT") && atoi(getenv("G6NPU_ONESHOT")) != 0; return o; }
+void free_packed(packed_fc * p) {
+    state & s = S();
+    if (s.t4prep) { g6_discard(s.t4prep); s.t4prep = nullptr; }      // a prepared request may name a graph unbound here
+    s.t4succ.clear(); s.t4last = nullptr;
+    for (auto & sl : p->graphs) for (auto & gg : sl) { g6_unbind(s.dev, gg.g); if (gg.in) g6_buf_free(gg.in); if (gg.out) g6_buf_free(gg.out); }
+    for (g6_buf * b : p->p1) g6_buf_free(b);
+    delete p;
+}
 void run_mul_mat(ggml_tensor * dst) {
     state & s = S(); const ggml_tensor * w = dst->src[0], * x = dst->src[1]; const int64_t M = ggml_nrows(x);
     std::string key; int idx = -1;
@@ -900,11 +994,15 @@ void run_mul_mat(ggml_tensor * dst) {
             }
             for (int64_t t = 0; t < M; ++t) memcpy((char *) dst->data + t * dst->nb[1], g.y.data() + (size_t) t * g.ntot + g.off[idx], n * sizeof(float));
             g.served |= 1u << idx;
+            if (oneshot() && g.served == (1u << nmem) - 1) {                 // every member served: drop the group's NPU copy
+                free_packed(g.p); g.p = nullptr; std::vector<float>().swap(g.x); std::vector<float>().swap(g.y); g.M = 0;
+            }
             return;
         }
     }
     packed_fc * p = pack_fc(w); GGML_ASSERT(p && "g6npu: weight not packable");
     fc_compute(p, (const float *) x->data, x->nb[1], M, (float *) dst->data, dst->nb[1]);
+    if (oneshot() && !p->cmd) { auto it = s.fc_cache.find(w->data); if (it != s.fc_cache.end() && it->second == p) { s.fc_cache.erase(it); free_packed(p); } }
 }
 
 // ---------------------------------------------------------------- MoE (fused rotated expert program)

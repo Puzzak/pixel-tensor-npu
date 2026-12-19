@@ -35,7 +35,7 @@ static int vec(fb f, size_t t, int i, size_t *data, uint32_t *len) {
   size_t v; if (!ref(f, t, i, &v)) return 0; *len = U32(f.b, v); *data = v + 4; return *data <= f.n;
 }
 static size_t elem_tab(fb f, size_t data, uint32_t k) { size_t e = data + 4 * (size_t)k; return e + U32(f.b, e); }
-static int dtype_bytes(int dt) { return dt == 7 ? 4 : dt == 1 || dt == 2 ? 1 : 0; }   // 7 f32, 1 int8, 2 packed 4-bit (bytes in shape)
+static int dtype_bytes(int dt) { return dt == 7 || dt == 4 ? 4 : dt == 1 || dt == 2 ? 1 : 0; }   // 7 f32, 4 int32 (e.g. ARG_MAX), 1 int8, 2 packed 4-bit (bytes in shape)
 
 static int read_port(fb w, size_t g_ports, uint32_t np, uint32_t idx, g6c_port *p) {
   if (idx >= np) return -1;

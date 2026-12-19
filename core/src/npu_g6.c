@@ -22,6 +22,10 @@ static St (*CreateVirtualDevice)(int, uint8_t, int, int, const char *, int, void
 static void *(*EdgeTpuDevice_GetVirtualDevice)(void *);
 static void *(*VirtualDevice_GetBufferFactory)(void *);
 static St (*VirtualDevice_RegisterGraphWithExternalParameter)(void *, const void *, size_t, int, int, int, int, void **, size_t, void **);
+static St (*VirtualDevice_RegisterGraph)(void *, const void *, size_t, int, int, int, int, void **);   // monolithic DGC0 (optional symbol)
+// (vdev, image, size, 0, 0, 1, 0, ext params, n_ext, large buffers, n_large, client intermediate (scratch) buffer, &graph): layout
+// from the vendor wrappers, which all call one internal registration function (optional symbol)
+static St (*VirtualDevice_RegisterGraphWithIntermediateBuffers)(void *, const void *, size_t, int, int, int, int, void **, size_t, void **, size_t, void *, void **);
 static St (*Graph_GetInputTensor)(void *, int, void **), (*Graph_GetOutputTensor)(void *, int, void **);
 static size_t (*TensorInfo_SizeBytes)(void *);
 static void *(*AllocateMemoryOptions2)(int, int, int, int);
@@ -41,7 +45,9 @@ static St (*VirtualDevice_CreateAcquireWakeLockRequest)(void *, void *, void **)
 
 struct g6_dev { void *vdev, *fac, *mem, *wl; int ps, mps, awake; };
 struct tprog;
-struct g6_prog { const void *desc; size_t n_desc; void *bp[8]; int np; const char *dir; struct tprog *tp; };   // bp[1] = per-graph weights
+#define G6_MAXP 32   /* parameter blobs per program (SD1.5 CLIP has 27) */
+struct g6_prog { const void *desc; size_t n_desc; void *bp[G6_MAXP]; int np; const char *dir; struct tprog *tp; void *mono; size_t n_mono; int dropped, mono_heap; };
+// bp[1] = per-graph weights; mono = monolithic program (SDK 2.3 plugin route: program.dgc0, DIVE image + weights inline), mmapped read-only
 
 static int bad(St s, const char *what) {
   if (!s.code) return 0;
@@ -77,6 +83,8 @@ static g6_dev *direct_open(int ps) {
   LOAD(Buffer_MapToDevice); LOAD(Buffer_FlushCache); LOAD(Buffer_InvalidateCache);
   LOAD(VirtualDevice_CreateInferenceRequest); LOAD(InferenceRequest_AddInput); LOAD(InferenceRequest_AddOutput);
   LOAD(InferenceRequest_SetPowerState); LOAD(InferenceRequest_SetMemoryPowerState); LOAD(VirtualDevice_Submit); LOAD(Request_Wait); LOAD(Request_Free);
+  *(void **)&VirtualDevice_RegisterGraph = dlsym(L, "DarwinnApi2_VirtualDevice_RegisterGraph");
+  *(void **)&VirtualDevice_RegisterGraphWithIntermediateBuffers = dlsym(L, "DarwinnApi2_VirtualDevice_RegisterGraphWithIntermediateBuffers");
   *(void **)&Request_IsCompleted = dlsym(L, "DarwinnApi2_Request_IsCompleted");
   *(void **)&Request_GetTiming = dlsym(L, "DarwinnApi2_Request_GetTiming"); *(void **)&TimingInfo_Free = dlsym(L, "DarwinnApi2_Request_TimingInfo_Free");   // optional (G6_SPIN)
   LOAD(VirtualDevice_CreateTpuAndMemoryWakeLock); LOAD(VirtualDevice_CreateAcquireWakeLockRequest); LOAD(VirtualDevice_CreateReleaseWakeLockRequest);
@@ -125,41 +133,128 @@ static g6_buf *alloc_heap(g6_dev *d, size_t size, const char *heap) {
   if (bad(Buffer_MapToDevice(b->dev), "MapToDevice")) return NULL;
   return b;
 }
+// ---- G6_GUARD: catch CPU writes into buffers the NPU writes (see npu_g6.h)
+#include <signal.h>
+static int gmode = -1;                                       // -1 unread, 0 off, 1 strict (mprotect + abort), 2 report only
+static struct { char *a; size_t n; size_t size; } greg[4096]; static int ngreg;
+static struct sigaction gold;
+static void gputs(const char *s) { ssize_t r = write(2, s, strlen(s)); (void)r; }
+static void ghex(const char *pre, uint64_t v) {
+  char b[40]; int i = 0; b[i++] = '0'; b[i++] = 'x'; for (int k = 60; k >= 0; k -= 4) b[i++] = "0123456789abcdef"[(v >> k) & 15]; b[i] = 0;
+  gputs(pre); gputs(b);
+}
+static void gsegv(int sig, siginfo_t *si, void *uc) {
+  char *a = (char *)si->si_addr;
+  for (int i = 0; i < ngreg; ++i) if (greg[i].a && a >= greg[i].a && a < greg[i].a + greg[i].n) {
+    gputs("[g6eng] G6_GUARD: CPU write into an NPU output buffer"); ghex(" at ", (uint64_t)a); ghex(" (buffer ", (uint64_t)greg[i].a);
+    ghex(", size ", greg[i].size); gputs("): its dirty cache lines would land on later NPU results. Write CPU data into a separate "
+      "buffer that the NPU only reads.\n"); abort();
+  }
+  sigaction(SIGSEGV, &gold, NULL); (void)sig; (void)uc;     // not ours: default handling on return (the access faults again)
+}
+static int guard_mode(void) {
+  if (gmode < 0) {
+    const char *e = getenv("G6_GUARD"); gmode = e && *e ? atoi(e) : 0;
+    if (gmode == 1) { struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = gsegv; sa.sa_flags = SA_SIGINFO; sigaction(SIGSEGV, &sa, &gold);
+      fprintf(stderr, "[g6eng] G6_GUARD=1: NPU output buffers are read-only for the CPU\n"); }
+  }
+  return gmode;
+}
+static int g6_clean(g6_buf *b);
+static void guard_out(g6_buf *b) {                          // b is about to be an NPU output (first time: clean the CPU cache once,
+  if (b->npu_out) return;                                   // so CPU initialization like memset can't land on NPU results later)
+  g6_clean(b); b->npu_out = 1;
+  if (!guard_mode()) return;
+  if (gmode != 1 || tach || !b->host || ((uintptr_t)b->host & 4095)) return;   // strict: page-aligned own mappings only (not views)
+  size_t n = (b->size + 4095) & ~(size_t)4095;
+  if (mprotect(b->host, n, PROT_READ)) { perror("[g6eng] G6_GUARD mprotect"); return; }
+  for (int i = 0; i < ngreg; ++i) if (!greg[i].a) { greg[i].a = b->host; greg[i].n = n; greg[i].size = b->size; return; }
+  if (ngreg < 4096) { greg[ngreg].a = b->host; greg[ngreg].n = n; greg[ngreg].size = b->size; ++ngreg; }
+}
+static void guard_forget(g6_buf *b) { for (int i = 0; i < ngreg; ++i) if (greg[i].a == b->host) greg[i].a = NULL; }
+static int guard_flush(g6_buf *b) {                         // a flush means the CPU wrote the buffer
+  if (!b->npu_out || !guard_mode()) return 0;
+  fprintf(stderr, "[g6eng] G6_GUARD: g6_flush of an NPU output buffer (%p, %zu B): the CPU wrote into a buffer the NPU writes\n", b->host, b->size);
+  if (gmode == 1) abort();
+  b->npu_out = 0; return 0;                                  // report mode: once per buffer
+}
 static int dsync(g6_buf *b, uint64_t f) { struct dma_buf_sync s = { f }; return ioctl(b->fd, DMA_BUF_IOCTL_SYNC, &s) ? (perror("[g6eng] DMA_BUF_IOCTL_SYNC"), 1) : 0; }
 g6_buf *g6_alloc(g6_dev *d, size_t size) { return alloc_heap(d, size, "system"); }
 // Host-write-only buffers (the host never reads them back): with Tachyon from the uncached heap (write-combined host mapping), since
 // the service syncs the CPU caches over every attached buffer on every call (~0.1 ms per MB; free for uncached buffers).
 g6_buf *g6_alloc_wc(g6_dev *d, size_t size) { return alloc_heap(d, size, tach ? "system-uncached" : "system"); }
-int g6_flush(g6_buf *b) { if (tach) return b->host ? dsync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) : 0; return bad(Buffer_FlushCache(b->dev), "FlushCache"); }
+static int g6_clean(g6_buf *b) { if (tach) return b->host ? dsync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) : 0; return bad(Buffer_FlushCache(b->dev), "FlushCache"); }
+int g6_flush(g6_buf *b) { guard_flush(b); if (tach) return b->host ? dsync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) : 0; return bad(Buffer_FlushCache(b->dev), "FlushCache"); }
 int g6_invalidate(g6_buf *b) { if (tach) return b->host ? dsync(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) : 0; return bad(Buffer_InvalidateCache(b->dev), "InvalidateCache"); }
 static void *import_file(g6_dev *d, const char *path) {
-  size_t n; void *data = read_file(path, &n); if (!data) { fprintf(stderr, "[g6eng] missing %s\n", path); return NULL; }
-  g6_buf *b = g6_alloc(d, n); if (!b) return NULL;
-  memcpy(b->host, data, n); free(data); if (g6_flush(b)) return NULL; return b->dev;
+  FILE *f = fopen(path, "rb"); if (!f) { fprintf(stderr, "[g6eng] missing %s\n", path); return NULL; }   // straight into the dma-buf:
+  fseek(f, 0, SEEK_END); size_t n = (size_t)ftell(f); fseek(f, 0, SEEK_SET);                                 // no heap copy (SD UNet p1 = 1.76 GB)
+  g6_buf *b = g6_alloc(d, n ? n : 1); if (!b) { fclose(f); return NULL; }
+  size_t got = fread(b->host, 1, n, f); fclose(f); if (got != n) { fprintf(stderr, "[g6eng] short read %s\n", path); return NULL; }
+  if (g6_flush(b)) return NULL; return b->dev;
 }
 g6_prog *g6_load(g6_dev *d, const char *dir) {
   char path[600]; g6_prog *p = calloc(1, sizeof *p); p->dir = strdup(dir);
   if (tach) { if (!(p->tp = t_prog_load(dir))) { free(p); return NULL; } return p; }
-  snprintf(path, sizeof path, "%s/desc.bin", dir); p->desc = read_file(path, &p->n_desc); if (!p->desc) return NULL;
+  snprintf(path, sizeof path, "%s/desc.bin", dir);
+  if (access(path, R_OK)) {                                  // no desc.bin: monolithic program.dgc0 (SDK 2.3 plugin route)
+    snprintf(path, sizeof path, "%s/program.dgc0", dir); struct stat st; int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); fprintf(stderr, "[g6eng] %s: no desc.bin or program.dgc0\n", dir); return NULL; }
+    p->n_mono = st.st_size;
+    if (getenv("G6_MONO_READ")) {                            // read() into memory (large sequential reads) instead of mmap + faults
+      p->mono = malloc(p->n_mono); p->mono_heap = 1; size_t got = 0;
+      while (p->mono && got < p->n_mono) { ssize_t r = read(fd, (char *)p->mono + got, p->n_mono - got > (8u << 20) ? (8u << 20) : p->n_mono - got); if (r <= 0) break; got += r; }
+      if (getenv("G6_DROP_FILE_CACHE")) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);   // our copy (then the driver's) is enough
+      close(fd); if (!p->mono || got != p->n_mono) { fprintf(stderr, "[g6eng] read %s failed\n", path); return NULL; }
+      return p;
+    }
+    p->mono = mmap(NULL, p->n_mono, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
+    if (p->mono == MAP_FAILED) { perror("[g6eng] mmap program.dgc0"); return NULL; }
+    return p;
+  }
+  p->desc = read_file(path, &p->n_desc); if (!p->desc) return NULL;
   p->np = 0;                                               // params = 1 + highest pK.bin present (p1 = weights may be absent: template dirs)
-  for (int k = 0; k < 8; ++k) { snprintf(path, sizeof path, "%s/p%d.bin", dir, k); if (!access(path, R_OK)) p->np = k + 1; }
+  for (int k = 0; k < G6_MAXP; ++k) { snprintf(path, sizeof path, "%s/p%d.bin", dir, k); if (!access(path, R_OK)) p->np = k + 1; }
   if (p->np < 2) p->np = 2;
   for (int k = 0; k < p->np; ++k) if (k != 1) { snprintf(path, sizeof path, "%s/p%d.bin", dir, k); if (!(p->bp[k] = import_file(d, path))) return NULL; }
   return p;
 }
 void *g6_bind(g6_dev *d, g6_prog *p, const char *p1) {
+  if (p->dropped) { fprintf(stderr, "[g6eng] bind after g6_drop_image\n"); return NULL; }
   char path[600]; if (!p1) { snprintf(path, sizeof path, "%s/p1.bin", p->dir); p1 = path; }
   if (tach) {                                                   // own weights: a container of its own, loaded now
     struct tcont *c = calloc(1, sizeof *c); if (!(c->own = read_file(p1, &c->ownlen))) { fprintf(stderr, "[g6eng] missing %s\n", p1); free(c); return NULL; }
     c->next = tconts; tconts = c; struct tgraph *g = t_add(c, p->tp); if (t_load(c)) { t_unbind(g); return NULL; } return g;
   }
-  void *bp[8], *g = NULL; memcpy(bp, p->bp, sizeof bp); if (!(bp[1] = import_file(d, p1))) return NULL;
+  if (p->mono) {
+    void *g = NULL;
+    if (!VirtualDevice_RegisterGraph) { fprintf(stderr, "[g6eng] no DarwinnApi2_VirtualDevice_RegisterGraph for a monolithic program\n"); return NULL; }
+    if (bad(VirtualDevice_RegisterGraph(d->vdev, p->mono, p->n_mono, 0, 0, 1, 0, &g), "RegisterGraph(monolithic)")) return NULL;
+    return g;
+  }
+  void *bp[G6_MAXP], *g = NULL; memcpy(bp, p->bp, sizeof bp); if (!(bp[1] = import_file(d, p1))) return NULL;
   if (bad(VirtualDevice_RegisterGraphWithExternalParameter(d->vdev, p->desc, p->n_desc, 0, 0, 1, 0, bp, p->np, &g), "RegisterGraph")) return NULL;
+  return g;
+}
+void *g6_bind_scratch(g6_dev *d, g6_prog *p, g6_buf *scratch) {   // register with a caller-owned intermediate (scratch) buffer
+  if (p->dropped) { fprintf(stderr, "[g6eng] bind after g6_drop_image\n"); return NULL; }
+  if (tach) { fprintf(stderr, "[g6eng] g6_bind_scratch: not with Tachyon\n"); return NULL; }
+  if (!VirtualDevice_RegisterGraphWithIntermediateBuffers) { fprintf(stderr, "[g6eng] no RegisterGraphWithIntermediateBuffers\n"); return NULL; }
+  void *g = NULL;
+  if (p->mono) {
+    if (bad(VirtualDevice_RegisterGraphWithIntermediateBuffers(d->vdev, p->mono, p->n_mono, 0, 0, 1, 0, NULL, 0, NULL, 0, scratch->dev, &g),
+            "RegisterGraphWithIntermediateBuffers(monolithic)")) return NULL;
+    return g;
+  }
+  char path[600]; snprintf(path, sizeof path, "%s/p1.bin", p->dir);
+  void *bp[G6_MAXP]; memcpy(bp, p->bp, sizeof bp); if (!(bp[1] = import_file(d, path))) return NULL;
+  if (bad(VirtualDevice_RegisterGraphWithIntermediateBuffers(d->vdev, p->desc, p->n_desc, 0, 0, 1, 0, bp, p->np, NULL, 0, scratch->dev, &g),
+          "RegisterGraphWithIntermediateBuffers")) return NULL;
   return g;
 }
 void *g6_bind_buf(g6_dev *d, g6_prog *p, g6_buf *p1) {
   if (tach) { if (!p1->host) { fprintf(stderr, "[g6eng] tachyon: bind to a released buffer\n"); return NULL; } return t_bind_buf(p->tp, p1); }
-  void *bp[8], *g = NULL; memcpy(bp, p->bp, sizeof bp); bp[1] = p1->dev;
+  void *bp[G6_MAXP], *g = NULL; memcpy(bp, p->bp, sizeof bp); bp[1] = p1->dev;
   if (bad(VirtualDevice_RegisterGraphWithExternalParameter(d->vdev, p->desc, p->n_desc, 0, 0, 1, 0, bp, p->np, &g), "RegisterGraph")) return NULL;
   return g;
 }
@@ -170,6 +265,7 @@ int g6_num_outputs(void *g) { if (tach) return ((struct tgraph *)g)->p->nout; in
 // so g6_prepare builds the next one ahead (e.g. while the NPU runs the current call: ~60-85 us of host work off the critical path)
 // and g6_start submits it. g6_submit = both.
 void *g6_prepare(g6_dev *d, void *g, g6_buf **in, int nin, g6_buf **out, int nout) {
+  for (int i = 0; i < nout; ++i) guard_out(out[i]);
   if (tach) return t_prepare(g, in, nin, out, nout);
   void *r = NULL;
   if (bad(VirtualDevice_CreateInferenceRequest(d->vdev, g, &r), "CreateInferenceRequest")) return NULL;
@@ -231,10 +327,19 @@ void g6_buf_free(g6_buf *b) {
     for (struct tcont *c = tconts; c; c = c->next) if (c->p1 == b) { if (!c->loaded) t_load(c); c->p1 = NULL; }
     t_unreg(b); if (b->host) { munmap(b->host, (b->size + 4095) & ~(size_t)4095); close(b->fd); } free(b); return;
   }
+  guard_forget(b);
   Buffer_Free(b->dev); if (b->host) munmap(b->host, (b->size + 4095) & ~(size_t)4095); close(b->fd); free(b);
 }
 int g6_set_param(void *g, int idx, g6_buf *b) { if (tach) return t_set_param(g, idx, b); return bad(Graph_SetExternalParameter(g, idx, b->dev), "SetExternalParameter"); }
 int g6_unbind(g6_dev *d, void *g) { if (tach) return t_unbind(g); return bad(VirtualDevice_UnregisterGraph(d->vdev, g), "UnregisterGraph"); }
+void g6_drop_image(g6_prog *p) {                          // monolithic: the driver copied the image at bind; drop our mapping
+  if (p && p->mono) { if (p->mono_heap) free(p->mono); else munmap(p->mono, p->n_mono); p->mono = NULL; p->n_mono = 0; p->dropped = 1; }
+}
+void g6_unload(g6_dev *d, g6_prog *p) {                  // after g6_unbind of every graph bound to p: drop the monolithic mmap
+  (void)d; if (!p) return;                                // (split programs keep their shared pK buffers: not freed here)
+  if (p->mono) { if (p->mono_heap) free(p->mono); else munmap(p->mono, p->n_mono); }
+  free((void *)p->dir); free(p);
+}
 int g6_wake(g6_dev *d, int on) {                         // acquire (1) / release (0) the device wake lock created by g6_open
   if (tach || !!on == d->awake) return 0;
   void *r = NULL;

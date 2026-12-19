@@ -3,6 +3,7 @@
 // libedgetpu_litert.so: a plain app uid, SELinux enforcing; ~0.5 ms more per call). G6_TRANSPORT=direct|tachyon forces one;
 // unset = direct, then Tachyon if the device cannot be opened. Tachyon needs /system/lib64 before /vendor/lib64 in LD_LIBRARY_PATH.
 // Programs = beta-SDK split dirs (desc.bin + p0/p1/p2.bin, see santafe/split_program.py), the same for both transports.
+// Direct transport also loads a monolithic dir (program.dgc0 only: SDK 2.3 plugin route, weights inline; g6_bind's p1 is ignored).
 #pragma once
 #include <stddef.h>
 #ifdef __cplusplus
@@ -10,16 +11,21 @@ extern "C" {
 #endif
 typedef struct g6_dev g6_dev;
 typedef struct g6_prog g6_prog;
-typedef struct { void *host, *dev; size_t size; int fd; } g6_buf;
+typedef struct { void *host, *dev; size_t size; int fd; int npu_out; } g6_buf;   // npu_out: used as an NPU output (G6_GUARD)
+// G6_GUARD=1: once a buffer is an NPU output its host mapping turns read-only; a CPU write faults and is reported (buffer, size),
+// then abort. CPU writes into a buffer the NPU also writes leave dirty cache lines that later land on NPU results (qwen_gen
+// 2026-12-19: run-to-run differences). Also aborts on g6_flush of such a buffer. G6_GUARD=2: report only (flush check). Unset: off.
 g6_dev *g6_open(int power_state);                       // device + TPU/memory wake lock held (direct); Tachyon: service context
 int g6_transport(g6_dev *d);                            // 0 = direct, 1 = Tachyon
 g6_buf *g6_alloc(g6_dev *d, size_t size);               // dma-heap "system" buffer, imported + mapped to the NPU
 g6_buf *g6_alloc_wc(g6_dev *d, size_t size);            // same for a buffer the host only writes (never reads): uncached with Tachyon
 int g6_flush(g6_buf *b);                                // host writes -> device
 int g6_invalidate(g6_buf *b);                           // device writes -> host
-g6_prog *g6_load(g6_dev *d, const char *dir);           // desc + every pK.bin except p1 imported once, shared by bound graphs
+g6_prog *g6_load(g6_dev *d, const char *dir);           // desc + every pK.bin (up to 32) except p1 imported once, shared by bound graphs
 void *g6_bind(g6_dev *d, g6_prog *p, const char *p1);   // register a graph for one weight blob (p1); NULL = dir/p1.bin
 void *g6_bind_buf(g6_dev *d, g6_prog *p, g6_buf *p1);   // same, with a caller-owned p1 buffer (contents can be rewritten later)
+void *g6_bind_scratch(g6_dev *d, g6_prog *p, g6_buf *scratch);   // register with a caller-owned scratch (intermediate) buffer:
+                                                        // graphs that never run at the same time can share one (direct only)
 size_t g6_in_size(void *graph, int i);
 size_t g6_out_size(void *graph, int i);
 int g6_num_outputs(void *graph);                        // probes indices until GetOutputTensor fails
@@ -36,6 +42,8 @@ void g6_view_free(g6_buf *v);
 void g6_buf_free(g6_buf *b);                            // Buffer_Free + unmap + close
 int g6_set_param(void *graph, int idx, g6_buf *b);      // DarwinnApi2_Graph_SetExternalParameter (idx 1 = weights)
 int g6_unbind(g6_dev *d, void *graph);                  // DarwinnApi2_VirtualDevice_UnregisterGraph
+void g6_drop_image(g6_prog *p);                          // monolithic program fully bound: unmap the image (driver has its copy); no more binds
+void g6_unload(g6_dev *d, g6_prog *p);                  // free a program after its graphs are unbound (monolithic: munmap)
 int g6_release_host(g6_dev *d, g6_buf *b);              // weights buffer no longer needed except by graphs bound to it: Tachyon loads
                                                         // their container(s) and frees b's memory (b->host = NULL); direct: no-op
 int g6_wake(g6_dev *d, int on);                         // re-acquire (1) / release (0) the wake lock taken by g6_open (G6_WL_TPU/G6_WL_MEM)

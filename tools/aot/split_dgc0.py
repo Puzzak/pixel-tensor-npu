@@ -87,7 +87,11 @@ def main():
         return
     mi = model(bc, 0)
     s2 = mi.tables(2)[0]
-    co = s2.tables(3)[0].bytes_(5)
+    iop = s2.tables(3)[0]
+    co = iop.bytes_(5)
+    if not co and iop.scalar(10, "<Q"):                         # >2 GB-style models: large_custom_options_offset/size
+        lo, ls = iop.scalar(9, "<Q"), iop.scalar(10, "<Q")      # (fields 9/10), offset from the inner model start
+        co = bytes(bc[lo:lo + ls])
     d = co.find(b"DGC0") - 4
     params = {}
     for t in s2.tables(0):

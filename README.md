@@ -132,6 +132,9 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
 - **LiteRT compiler plugin** (`backends/litert_plugin`) that serves precompiled programs to unchanged LiteRT apps.
 - **LFM3-Omni speech generator** (`apps/lfm3_omni`): depthformer + codec as NPU programs (on-device parity pending).
 - **Fleet RAG** (`apps/g6rag`): index/query/MCP server on the NPU embedding service.
+- **Text-to-image** (`apps/imggen`): Stable Diffusion 1.5 + Hyper-SD 4-step at ~3.8 s per 512×512 image, and an int8 build of
+  the 7B Qwen-Image-2.1-Turbo diffusion transformer (32 blocks + VAE on the NPU, text encoder on the CPU) at ~40 s per image;
+  compiled models on Hugging Face (links in `apps/imggen/README.md`).
 - **No root at run time.** Under enforcing, an app gets the NPU fd from Google's `edgetpu_app_service` if it is on the
   EdgeTPU allowlist; the entry format is documented in `docs/RESULTS.md` and `tools/edgetpu_allowlist_entry.sh` generates
   one. A ROM (or a one-time privileged setup) sets the entry; the inference process itself is unprivileged.
@@ -183,7 +186,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | `backends/litert_plugin/` | LiteRT compiler plugin serving precompiled programs to unchanged LiteRT apps | C |
 | `llama/` | llama.cpp build/wiring scripts (CPU + Vulkan PowerVR + OpenCL + G6NPU), turbo3 KV CPU fast path patch | scripts |
 | `models/` | `bonsai27/` Bonsai-27B 1-bit engine (own NPU programs, llama.cpp vocab only); `lfm2/` decode runner + chat template; `embeddinggemma/` embeddings server | C / C++ |
-| `apps/` | `agentc` (terminal agent harness over the local NPU model: shell/file/memory tools with a risk-checked approval gate), `g6rag` (RAG index/query/MCP), `lfm3_omni` (speech generator NPU port) | C |
+| `apps/` | `agentc` (terminal agent harness over the local NPU model: shell/file/memory tools with a risk-checked approval gate), `g6rag` (RAG index/query/MCP), `lfm3_omni` (speech generator NPU port), `imggen` (text-to-image: `sd_gen`, `qwen_gen`, `qwen-te`) | C, C++ (qwen-te) |
 | `g4/` | Tensor G4 (Pixel 9): `libnpu_g4` raw runtime, `ggml-g4npu` llama.cpp backend, layout tools, scripts — see `g4/README.md` | C / C++ |
 | `common/` | shared C: SentencePiece BPE tokenizer, JSON | C |
 | `tools/` | offline: template builders, `split_dgc0.py` (compiled tflite → program parts), program/tflite inspectors, generic runner, DGC0 walker + sub-byte packer, recipe GGUF builder, quantization/KLD harness, allowlist entry generator | Python / C |
