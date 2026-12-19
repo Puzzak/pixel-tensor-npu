@@ -1,0 +1,54 @@
+# lfm2_onecall — LFM2.5-8B-A1B one-call engine + OpenAI-compatible server
+
+A standalone C engine for [LFM2.5-8B-A1B](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B) on the Tensor G6 NPU. Each token is a
+**chain of NPU calls with no CPU glue between them** (47 calls per decode token: per-layer mixers for attention / short conv +
+MoE routing, the experts as looped programs, dense layers, head); the host only embeds the token, applies RoPE and samples.
+Prompts are prefilled in batched chunks. Context past 4,096 tokens runs as 4,096-cell segments whose attention partials are
+merged on the NPU, up to 131,072 cells. `lfm_serve` is an OpenAI-compatible HTTP server (`/v1/chat/completions` with streaming
+and tool calls, `/v1/completions`, `/v1/models`) with the same chat template and thinking controls as llama-server.
+
+The NPU programs, tokenizer and offsets are on Hugging Face:
+[xThr45hx/LFM2.5-8B-A1B-Tensor_G6](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6), folder `onecall/`, plus
+`Tensor_G6_kernels/` (looped expert program + layout map) and the GGUF (token embedding + experts, packed at load).
+
+## Results (Pixel 11 Pro XL, 2026-12-12 .. 12-17, same GGUF)
+
+| | lfm_serve | llama.cpp + ggml-g6npu |
+|---|---|---|
+| decode, short context | **30.8–33.6 tok/s** (26–31 in real agent tasks) | 11.5–11.6 tok/s (11–12 in the same tasks) |
+| prompt, 897 tokens | **739 tok/s** (808 with `--pf-fused`) | 268 tok/s |
+| prompt, 3,000 / 16,384 tokens | **748 / 449 tok/s** | — |
+| first 33.9k-token prompt | **88.9 s** | 232 s |
+| decode at 34k / 66k / 104k tokens of context | **21.8 / 17.3 / 13.8 tok/s** | 7–9 / 6.2 / 4.3 tok/s |
+| 22-prompt behaviour suite / agent tool tests | 15–16 of 22 / 14 of 18 | 15 of 22 / 14 of 18 |
+
+Attention vs float attention over the same int8 cache: cosine ≥ 0.99986 at 8k–122k tokens, no drift with segment count.
+Needles found at 17k and 65k; in a 122k prompt a needle ~12k back is found, ones ~61k / ~91k back are missed by both paths
+(the model, not the numerics). Prompt reuse is canonical: prefill chunks are cut at absolute positions, so a resumed prompt
+gives the same numbers as a fresh one.
+
+## Build and run (on the phone)
+```sh
+make            # needs clang and libzstd (Termux: pkg install clang zstd)
+cd /path/to/LFM2.5-8B-A1B-Tensor_G6    # the Hugging Face repo, with the GGUF
+export LFM_KERNELS=Tensor_G6_kernels G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6 LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:$PREFIX/lib
+su -c "... lfm_serve --port 8102 --progs onecall/progs --pf onecall/pf --assets onecall/assets \
+  --ctx 128000 --long-progs onecall/progsL --long-pf onecall/pfL"
+```
+Options: `--host`, `--port`, `--alias NAME`, `--ctx N` (default 4096; larger contexts need `--long-progs` / `--long-pf`),
+`--pf none` (token-by-token prompts), `--pf-fused` (fused prefill attention programs: +~1.1 GB, a little faster below 4k
+tokens), `--reuse canonical|max`. Without `--progs` / `--pf` / `--assets` the defaults are `progsV`, `pf`, `assets`,
+`progsL`, `pfL` under `$LFM_ONECALL_DIR` (default: the current directory). `LFM_KERNELS` defaults to `./kernels`.
+Device access: root, or an app uid on the EdgeTPU allowlist (see the top-level README). Memory: ~6.3 GB of NPU buffers
+(dma-buf) at 131,072 cells.
+
+## Files
+| file | what |
+|---|---|
+| `engine.c`, `engine.h` | engine library: program loading, expert packing from the GGUF, decode chain, batched prefill, segmented long context, conv-state snapshots for multi-turn reuse |
+| `lfm_serve.c` | HTTP server, sampling, streaming, prompt reuse |
+| `chat.c`, `chat.h` | chat template in C (byte-identical to llama-server's rendering on 12 agent-style prompts) and the tool-call parser |
+| `tok.c`, `tok.h`, `unicode_flags.h` | byte-level BPE tokenizer (`tok.bin` from the HF assets) |
+| `pack24.c`, `pack24.h` | experimental LFM2.5-24B-A2B expert packing (not part of the 8B path; no 24B programs are published) |
+
+cJSON comes from `apps/agentc/`.

@@ -43,6 +43,12 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
     Server test: 5k needle (284 t/s prefill), cached follow-up turn, a 16k chat sharing a prefix, new chats — all correct.
   - Google Camera photo + video while our server generated, NNAPI `google-edgetpu` still working during and after,
     0 NPU errors in dmesg.
+- **LFM2.5-8B-A1B one-call engine, ~31 tok/s decode, 128k context** (2026-12, `models/lfm2_onecall`; programs on
+  [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6), folder `onecall/`): a standalone C engine + OpenAI
+  server that runs each token as a chain of 47 NPU calls with no CPU glue between them. Decode 30.8–33.6 tok/s vs 11.5–11.6
+  through llama.cpp, 897-token prompt 739 vs 268 tok/s, first 33.9k-token prompt 88.9 vs 232 s, decode at 104k context 13.8 vs
+  4.3 tok/s; attention matches float attention to cosine ≥ 0.99986 out to 122k tokens; same behaviour-suite and agent-test
+  scores as the llama.cpp path.
 - **Any GGUF through int4 tiles** (2026-12-10, manifest `tile4`): weight matmuls with no shape-specific program run as a grid of
   1024×2048 or 1024×3072 int4 tiles in **one NPU call per matmul** — a 212-byte loop in the tile program's DIVE control code
   walks the grid and the NPU accumulates the K slices itself (y = FC + acc). Each row slice is Hadamard-rotated with an MSE-clipped
@@ -133,7 +139,8 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
 - **LFM3-Omni speech generator** (`apps/lfm3_omni`): depthformer + codec as NPU programs (on-device parity pending).
 - **Fleet RAG** (`apps/g6rag`): index/query/MCP server on the NPU embedding service.
 - **Text-to-image** (`apps/imggen`): Stable Diffusion 1.5 + Hyper-SD 4-step at ~3.8 s per 512×512 image, and an int8 build of
-  the 7B Qwen-Image-2.1-Turbo diffusion transformer (32 blocks + VAE on the NPU, text encoder on the CPU) at ~40 s per image;
+  the 7B Qwen-Image-2.1-Turbo diffusion transformer (32 blocks + VAE on the NPU, text encoder on the NPU by default through
+  int8 tiles, CPU fallback) at ~40 s per image (measured with the CPU encoder; the NPU encoder ties it warm, without the CPU heat);
   compiled models on Hugging Face (links in `apps/imggen/README.md`).
 - **No root at run time.** Under enforcing, an app gets the NPU fd from Google's `edgetpu_app_service` if it is on the
   EdgeTPU allowlist; the entry format is documented in `docs/RESULTS.md` and `tools/edgetpu_allowlist_entry.sh` generates
@@ -175,6 +182,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-12-11 | Tachyon transport: the same programs through Google's Tachyon compute service, no root, no allowlist, SELinux enforcing (containers built from desc + p0/p1/p2, weights shared per container, automatic fallback from the direct path); Llama-3.2-1B 17–18 t/s, Llama-3.2-3B 8.4 t/s, LFM2.5-8B-A1B 7.6 t/s as a plain app uid, text identical to the direct path | `core/src/npu_g6_tachyon.inc` |
 | 2026-12-10 | tail chain (last layer + final norm + vocab head in one call: 29 matmul calls/token) and the attention mirror sync fast path (KV writes recorded by the backend, sentinel fallback to the full scan; 0.63 ms/token less at ~1k context, more at long context) | `backends/ggml/ggml-g6npu.cpp`, `ggml-g6npu-attn.inc` |
 | 2026-12-08 | LFM2.5 MoE: a token's 4 experts in one NPU call (looped expert program, 88 → 22 expert calls per token); compiled models published on Hugging Face | `kernels/exprot_m16_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) |
+| 2026-12-12 | LFM2.5 one-call engine: the whole token as one chain of 47 NPU calls (decode ~31 tok/s), batched prefill, segmented attention to 131,072 cells; OpenAI server `lfm_serve` | `models/lfm2_onecall/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) `onecall/` |
 
 
 ## Layout
@@ -185,7 +193,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | `backends/ggml/` | llama.cpp backend (`GGML_G6NPU`): claims the weight matmuls, fuses known patterns into single programs | C++ |
 | `backends/litert_plugin/` | LiteRT compiler plugin serving precompiled programs to unchanged LiteRT apps | C |
 | `llama/` | llama.cpp build/wiring scripts (CPU + Vulkan PowerVR + OpenCL + G6NPU), turbo3 KV CPU fast path patch | scripts |
-| `models/` | `bonsai27/` Bonsai-27B 1-bit engine (own NPU programs, llama.cpp vocab only); `lfm2/` decode runner + chat template; `embeddinggemma/` embeddings server | C / C++ |
+| `models/` | `bonsai27/` Bonsai-27B 1-bit engine (own NPU programs, llama.cpp vocab only); `lfm2/` decode runner + chat template; `lfm2_onecall/` LFM2.5 one-call engine + OpenAI server (`lfm_serve`); `embeddinggemma/` embeddings server | C / C++ |
 | `apps/` | `agentc` (terminal agent harness over the local NPU model: shell/file/memory tools with a risk-checked approval gate), `g6rag` (RAG index/query/MCP), `lfm3_omni` (speech generator NPU port), `imggen` (text-to-image: `sd_gen`, `qwen_gen`, `qwen-te`) | C, C++ (qwen-te) |
 | `g4/` | Tensor G4 (Pixel 9): `libnpu_g4` raw runtime, `ggml-g4npu` llama.cpp backend, layout tools, scripts — see `g4/README.md` | C / C++ |
 | `common/` | shared C: SentencePiece BPE tokenizer, JSON | C |
