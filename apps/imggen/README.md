@@ -1,12 +1,14 @@
-# imggen: text-to-image on the Tensor G6 NPU
+# imggen: text-to-image on the Tensor G6 and G4 NPUs
 
 Two C runners on `libnpu_g6` (direct DarwinnApi2 runtime, no LiteRT at run time) plus a llama.cpp tool for the text encoder.
+`sd_gen` also runs on the Tensor G4 (Pixel 9) through `libnpu_g4`: see [`g4/`](g4/README.md).
 Compiled models are on Hugging Face:
 
 | runner | model (Hugging Face) | 512×512 image |
 |---|---|---|
 | `sd_gen` | [xThr45hx/SD15-Hyper4-Tensor_G6](https://huggingface.co/xThr45hx/SD15-Hyper4-Tensor_G6) — SD 1.5 + Hyper-SD 4-step | ~3.8 s (2.7 s with TAESD) |
 | `sd_gen` | [xThr45hx/RealisticVision6-Hyper4-Tensor_G6](https://huggingface.co/xThr45hx/RealisticVision6-Hyper4-Tensor_G6) — photoreal, adult-capable | ~4.5 s |
+| `sd_gen` on the Tensor G4: [`g4/`](g4/README.md) | [xThr45hx/SD15-Hyper4-Tensor_G4](https://huggingface.co/xThr45hx/SD15-Hyper4-Tensor_G4) — the same SD 1.5 + Hyper-SD 4-step for the Pixel 9 | ~4.9 s with TAESD |
 | `qwen_gen` + `qwen-te` | [xThr45hx/Tensor_G6-ImageGen-int8](https://huggingface.co/xThr45hx/Tensor_G6-ImageGen-int8) — int8 build of Qwen-Image-2.1-Turbo (non-commercial license) | ~40 s |
 
 ## Build (on the phone, Termux)

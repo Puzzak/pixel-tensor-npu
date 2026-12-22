@@ -145,7 +145,8 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
 - **LiteRT compiler plugin** (`backends/litert_plugin`) that serves precompiled programs to unchanged LiteRT apps.
 - **LFM3-Omni speech generator** (`apps/lfm3_omni`): depthformer + codec as NPU programs (on-device parity pending).
 - **Fleet RAG** (`apps/g6rag`): index/query/MCP server on the NPU embedding service.
-- **Text-to-image** (`apps/imggen`): Stable Diffusion 1.5 + Hyper-SD 4-step at ~3.8 s per 512×512 image, and an int8 build of
+- **Text-to-image** (`apps/imggen`): Stable Diffusion 1.5 + Hyper-SD 4-step at ~3.8 s per 512×512 image (~4.9 s on the
+  Tensor G4, `apps/imggen/g4`), and an int8 build of
   the 7B Qwen-Image-2.1-Turbo diffusion transformer (32 blocks + VAE on the NPU, text encoder on the NPU by default through
   int8 tiles, CPU fallback) at ~40 s per image (measured with the CPU encoder; the NPU encoder ties it warm, without the CPU heat);
   compiled models on Hugging Face (links in `apps/imggen/README.md`).
