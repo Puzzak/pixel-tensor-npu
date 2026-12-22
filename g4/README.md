@@ -54,12 +54,13 @@ su 0 -c 'out/g4run -n 10 -o /tmp model.dgc0'
 out/g4desc parse model.dgc0                 # no device needed
 backends/ggml/wire_g4npu.sh <llama.cpp>     # then cmake -DGGML_G4NPU=ON; patch -p1 < backends/ggml/llama-kv-restore-hook.patch
 ```
-Backend env: `G4NPU_KERNELS=<dir with manifest.txt>`, `G4NPU_EXPERTS=rot`, `G4_WL_TPU=6 G4_WL_MEM=6`, `-fa on`,
+Backend env: `G4NPU_KERNELS=<dir with manifest.txt>` (kernels: see "Not included"), `G4NPU_EXPERTS=rot`, `G4_WL_TPU=6 G4_WL_MEM=6`, `-fa on`,
 `--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). Runs as root.
 
 ## Not included
-Compiled NPU programs (the FC / expert / attention templates under `G4NPU_KERNELS`, and test `.dgc0` models), vendor
-descriptor captures, and the offline tooling that builds the programs (see `../NOTICE`).
+Compiled NPU programs. The LFM2.5-8B-A1B set for `G4NPU_KERNELS` (FC / expert / attention templates) is on Hugging Face:
+[`xThr45hx/Tensor_G4-NPU-kernels`](https://huggingface.co/xThr45hx/Tensor_G4-NPU-kernels), folder `g4npu_kernels16/`. Also not
+here: test `.dgc0` models, vendor descriptor captures, and the offline tooling that builds the programs (see `../NOTICE`).
 
 ## Protocol (recovered with `re/vii_capture.c`, an LD_PRELOAD on the vendor flow)
 

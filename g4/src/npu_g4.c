@@ -17,6 +17,7 @@
 #endif
 #include <poll.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,7 +51,11 @@ typedef struct {
   uint32_t vts[FB_MAXVT]; int nvt;   // written vtables, as offsets from the end
   int err;
 } fbb;
-static void fb_init(fbb *b) { memset(b, 0, sizeof *b); b->head = FB_CAP; b->minalign = 1; }
+// One builder per thread, reused: a 256 KB malloc/free per descriptor costs ~10 us on Android. No two are open at once.
+static fbb *fb_new(void) {
+  static _Thread_local fbb b;
+  memset(&b.head, 0, sizeof b - offsetof(fbb, head)); b.head = FB_CAP; b.minalign = 1; return &b;
+}
 static uint32_t fb_size(const fbb *b) { return (uint32_t)(FB_CAP - b->head); }
 static uint8_t *fb_at(fbb *b, uint32_t off) { return b->buf + FB_CAP - off; }   // FlatBufferBuilder::data_at
 static void fb_zero(fbb *b, size_t n) { if (n > b->head) { b->err = 1; return; } b->head -= n; memset(b->buf + b->head, 0, n); }
@@ -120,28 +125,28 @@ static uint32_t root_table(fbb *b, uint32_t empty, uint8_t type, uint32_t val) {
 }
 
 size_t g4_desc_scratch(uint8_t *out, size_t cap, uint64_t va, uint64_t size) {
-  fbb *b = malloc(sizeof *b); if (!b) return 0; fb_init(b);
+  fbb *b = fb_new();
   uint32_t e = fb_vec_empty(b); uint64_t r[2] = { va, size };
   uint32_t v = fb_vec_inline(b, r, 1, 16, 8);
   uint32_t s = fb_start(b); fb_add_off(b, 0, v); uint32_t t = fb_end(b, s);
-  size_t n = fb_finish(b, root_table(b, e, 5, t), out, cap); free(b); return n;
+  size_t n = fb_finish(b, root_table(b, e, 5, t), out, cap); return n;
 }
 size_t g4_desc_wake(uint8_t *out, size_t cap) {
-  fbb *b = malloc(sizeof *b); if (!b) return 0; fb_init(b);
+  fbb *b = fb_new();
   uint32_t e = fb_vec_empty(b);
   // {tpu, memory} wake-lock power levels; vendor default {3, 1}. G4_WL_TPU / G4_WL_MEM override (the G6 analog, 6/6, removed the
   // per-request clock ramp and the memory-clock starvation there).
   const char *et = getenv("G4_WL_TPU"), *em = getenv("G4_WL_MEM");
   uint16_t wt = et ? (uint16_t)atoi(et) : G4_DEF_WL_TPU, wm = em ? (uint16_t)atoi(em) : G4_DEF_WL_MEM;
   uint32_t s = fb_start(b); fb_add_u16(b, 1, wm); fb_add_u16(b, 0, wt); uint32_t t = fb_end(b, s);
-  size_t n = fb_finish(b, root_table(b, e, 6, t), out, cap); free(b); return n;
+  size_t n = fb_finish(b, root_table(b, e, 6, t), out, cap); return n;
 }
 // nested "external buffers" FlatBuffer: R{ f0: [X{ f0: [Seg{f1 index, f2 {va,size}}] }] (or empty), f1: [] }
 static size_t inner_fb(uint8_t *out, size_t cap, const g4_segva *seg, int nseg, int with_x) {
-  fbb *b = malloc(sizeof *b); if (!b) return 0; fb_init(b);
+  fbb *b = fb_new();
   uint32_t xv;
   if (with_x) {
-    uint32_t so[G4_MAX_SEG]; if (nseg > G4_MAX_SEG) { free(b); return 0; }
+    uint32_t so[G4_MAX_SEG]; if (nseg > G4_MAX_SEG) { return 0; }
     for (int i = 0; i < nseg; i++) {
       uint64_t r[2] = { seg[i].va, seg[i].size };
       uint32_t s = fb_start(b); fb_add_struct(b, 2, r, 16, 8); fb_add_u32(b, 1, seg[i].index); so[i] = fb_end(b, s);
@@ -152,27 +157,27 @@ static size_t inner_fb(uint8_t *out, size_t cap, const g4_segva *seg, int nseg, 
   } else xv = fb_vec_empty(b);
   uint32_t e = fb_vec_empty(b);
   uint32_t s = fb_start(b); fb_add_off(b, 1, e); fb_add_off(b, 0, xv); uint32_t r = fb_end(b, s);
-  size_t n = fb_finish(b, r, out, cap); free(b); return n;
+  size_t n = fb_finish(b, r, out, cap); return n;
 }
 size_t g4_desc_load(uint8_t *out, size_t cap, uint64_t exec_va, uint64_t exec_size, const g4_segva *seg, int nseg) {
   uint8_t *in = malloc(65536); if (!in) return 0;
   size_t ni = inner_fb(in, 65536, seg, nseg, 1); if (!ni) { free(in); return 0; }
-  fbb *b = malloc(sizeof *b); if (!b) { free(in); return 0; } fb_init(b);
+  fbb *b = fb_new();
   uint32_t e = fb_vec_empty(b);
   uint32_t nv = fb_vec_bytes_aligned(b, in, (uint32_t)ni, 16);
   uint64_t x[2] = { exec_va, exec_size };
   uint32_t s = fb_start(b); fb_add_off(b, 2, nv); fb_add_struct(b, 0, x, 16, 8); uint32_t t = fb_end(b, s);
-  size_t n = fb_finish(b, root_table(b, e, 3, t), out, cap); free(b); free(in); return n;
+  size_t n = fb_finish(b, root_table(b, e, 3, t), out, cap); free(in); return n;
 }
 size_t g4_desc_unload(uint8_t *out, size_t cap, uint64_t token) {   // root type 4 {token} — captured from vendor UnregisterGraph
-  fbb *b = malloc(sizeof *b); if (!b) return 0; fb_init(b);
+  fbb *b = fb_new();
   uint32_t e = fb_vec_empty(b);
   uint32_t s = fb_start(b); fb_add_u64(b, 0, token); uint32_t t = fb_end(b, s);
-  size_t n = fb_finish(b, root_table(b, e, 4, t), out, cap); free(b); return n;
+  size_t n = fb_finish(b, root_table(b, e, 4, t), out, cap); return n;
 }
 size_t g4_desc_exec(uint8_t *out, size_t cap, uint64_t token, const g4_iova *in, int nin, const g4_iova *out_io, int nout) {
   uint8_t inner[256]; size_t ni = inner_fb(inner, sizeof inner, NULL, 0, 0); if (!ni) return 0;
-  fbb *b = malloc(sizeof *b); if (!b) return 0; fb_init(b);
+  fbb *b = fb_new();
   uint32_t e = fb_vec_empty(b);
   uint32_t iv = fb_vec_inline(b, in, (uint32_t)nin, 16, 8);
   uint32_t ov = fb_vec_inline(b, out_io, (uint32_t)nout, 16, 8);
@@ -184,7 +189,7 @@ size_t g4_desc_exec(uint8_t *out, size_t cap, uint64_t token, const g4_iova *in,
   // field 8 is the power state the graph runs at (G4_PSTATE overrides); Google's Gemma runtime asks for 6, the top one
   fb_add_u16(b, 9, 1); fb_add_u16(b, 8, getenv("G4_PSTATE") ? (uint16_t)atoi(getenv("G4_PSTATE")) : G4_DEF_PSTATE);
   uint32_t t = fb_end(b, s);
-  size_t n = fb_finish(b, root_table(b, e, 1, t), out, cap); free(b); return n;
+  size_t n = fb_finish(b, root_table(b, e, 1, t), out, cap); return n;
 }
 
 // =====================================================================================================================
