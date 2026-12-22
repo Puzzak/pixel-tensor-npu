@@ -262,6 +262,26 @@ static int parse(const void *dgc, size_t n, g4_info *info, char *err, size_t err
     }
     if (io) info->nout = (int)nl; else info->nin = (int)nl;
   }
+  // The graph can declare inputs its executable does not read (e.g. the last layer's K/V in a prefill program). They are not
+  // among the executable's layers, but the firmware counts them: list the graph's inputs, in the graph's order.
+  size_t gi = fld(d, g, 1); gi = gi ? deref(d, gi) : 0; uint32_t ngi = gi ? vlen(d, gi) : 0;
+  if (!d->bad && ngi > (uint32_t)info->nin) {
+    if (ngi > G4_MAX_IO) PERR("%u graph inputs > G4_MAX_IO", ngi);
+    static _Thread_local g4_tensor in[G4_MAX_IO]; int found = 0;
+    for (uint32_t k = 0; k < ngi; k++) {
+      uint32_t vi = fu32(d, velem(d, gi, k), 0, 0); if (vi >= nv) PERR("graph input %u: value %u of %u", k, vi, nv);
+      size_t v = velem(d, vals, vi); memset(&in[k], 0, sizeof in[k]); rstr(d, fld(d, v, 2), in[k].name, sizeof in[k].name);
+      int l = 0; while (l < info->nin && strcmp(info->in[l].name, in[k].name)) l++;
+      if (l < info->nin) { in[k] = info->in[l]; found++; continue; }
+      uint8_t ty = fu8(d, v, 1, 0); uint64_t sz = ty == 7 ? 4 : ty == 1 ? 1 : 0;   // f32, int8
+      if (!sz) PERR("unused input %s: element type %u not known", in[k].name, ty);
+      size_t dims = deref(d, fld(d, v, 0)); for (uint32_t q = 0; q < vlen(d, dims) && !d->bad; q++) sz *= ru32(d, dims + 4 + 4 * q);
+      if (sz > 0xffffffffu) PERR("unused input %s: too large", in[k].name);
+      in[k].size = (uint32_t)sz;
+    }
+    if (found != info->nin) PERR("%d of %d executable inputs found among the graph's %u", found, info->nin, ngi);
+    memcpy(info->in, in, ngi * sizeof *in); info->nin = (int)ngi;
+  }
   // external segments: graph values of kind 2 (blob) stored outside DWS0 (storage 5), packed after the FlatBuffer
   uint64_t off = info->exec_off + info->exec_size, align = fu32(r, root, 6, 64);
   if (!align || (align & (align - 1))) align = 64;
@@ -576,7 +596,7 @@ g4_model *g4_load(g4_dev *d, const void *dgc, size_t n) {
   char e[200];
   if (g4_parse(dgc, n, &m->info, e, sizeof e)) { seterr(d, "parse: %s", e); free(m); return NULL; }
   const g4_info *I = &m->info; size_t sz = n - I->wrapper;
-  if (buf_init(d, &m->dgc, sz, 0, 0xffffffffu) || buf_init(d, &m->desc, 4096, 0, 0xffffffffu)) goto fail;
+  if (buf_init(d, &m->dgc, sz, 0, 0xffffffffu) || buf_init(d, &m->desc, 65536, 0, 0xffffffffu)) goto fail;
   put(&m->dgc, (const uint8_t *)dgc + I->wrapper, sz);
   g4_segva sv[G4_MAX_SEG];
   for (int i = 0; i < I->nseg; i++) {
@@ -584,7 +604,7 @@ g4_model *g4_load(g4_dev *d, const void *dgc, size_t n) {
     if (I->seg[i].scratch) { if (buf_init(d, &m->scr[i], I->seg[i].size, 8, 0xffffffffu)) goto fail; sv[i].va = m->scr[i].va; }
     else sv[i].va = m->dgc.va + I->seg[i].off;
   }
-  uint8_t t[2048]; size_t dl = g4_desc_load(t, sizeof t, m->dgc.va + I->exec_off, I->exec_size, sv, I->nseg);
+  static _Thread_local uint8_t t[65536]; size_t dl = g4_desc_load(t, sizeof t, m->dgc.va + I->exec_off, I->exec_size, sv, I->nseg);
   if (!dl) { seterr(d, "load descriptor overflow"); goto fail; }
   put(&m->desc, t, dl);
   if (vii(d, &m->desc, dl, 11, 0, (uint8_t)(1u << (I->cluster & 7)), 0, 0)) goto fail;

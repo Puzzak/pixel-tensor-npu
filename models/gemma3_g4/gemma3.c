@@ -45,7 +45,7 @@ static g4_dev *D;
 static g4_buf *KC[64], *VC[64];           // KV cache per layer
 static int L;                             // layers
 static prog P[2];                         // prefill, decode
-static const int8_t *emb_q; static const float *emb_s; static int vocab;
+static const int8_t *emb_q; static const float *emb_s; static int vocab, emb_bits = 8;   // int8 or packed int4 (low nibble first)
 static double inv_g[HEAD / 2], inv_l[HEAD / 2];
 static int verbose;
 
@@ -59,6 +59,7 @@ static int bind(prog *p, const char *pfx) {
     if (sscanf(n, "kv_cache_k_%d", &l) == 1 || sscanf(n, "kv_cache_v_%d", &l) == 1) {
       if (l < 0 || l >= 64) return -1;
       g4_buf **c = n[9] == 'k' ? &KC[l] : &VC[l];
+      if (*c && (*c)->size != I->in[k].size) { fprintf(stderr, "%s: cache size differs between prefill and decode\n", n); return -1; }
       if (!*c && !(*c = g4_alloc(D, I->in[k].size))) return -1;
       if (l >= L) L = l + 1;
       p->in[k] = *c; continue;
@@ -81,7 +82,13 @@ static int bind(prog *p, const char *pfx) {
 }
 
 static void embed(float *dst, int tok) {
-  const int8_t *q = emb_q + (size_t)tok * DIM; float s = emb_s[tok] * sqrtf((float)DIM);
+  float s = emb_s[tok] * sqrtf((float)DIM);
+  if (emb_bits == 4) {
+    const uint8_t *b = (const uint8_t *)emb_q + (size_t)tok * (DIM / 2);
+    for (int i = 0; i < DIM; i++) dst[i] = ((int)((b[i >> 1] >> ((i & 1) * 4)) & 15) ^ 8) * s - 8 * s;
+    return;
+  }
+  const int8_t *q = emb_q + (size_t)tok * DIM;
   for (int i = 0; i < DIM; i++) dst[i] = q[i] * s;
 }
 
@@ -104,18 +111,22 @@ static void mask(prog *p, int pos, int n, int rows) {
   }
 }
 
-// write the K/V rows of the block's first N tokens (block width ROWS) into the cache at POS
-static void cache_update(prog *p, int pos, int n, int rows) {
+// write the K/V rows of the block's first N tokens (block width ROWS) into the cache at POS. The cache is float or int8 (told
+// by its size); int8 rows are copied as they are, since a layer's rows and cache share one scale.
+static int cache_update(prog *p, int pos, int n, int rows) {
   for (int l = 0; l < L; l++) {
     if (!p->slice_k[l] || !p->slice_v[l]) continue;
-    float *k = KC[l]->host, *v = VC[l]->host;
-    memcpy(k + (size_t)pos * HEAD, p->slice_k[l], sizeof(float) * HEAD * n);
-    g4_flush_range(KC[l], sizeof(float) * (size_t)pos * HEAD, sizeof(float) * HEAD * n);
+    size_t ek = KC[l]->size / ((size_t)CTX * HEAD), ev = VC[l]->size / ((size_t)CTX * HEAD);
+    if ((ek != 1 && ek != 4) || (ev != 1 && ev != 4)) { fprintf(stderr, "layer %d: cache of %zu / %zu bytes per value\n", l, ek, ev); return -1; }
+    uint8_t *k = KC[l]->host, *v = VC[l]->host; const uint8_t *sk = (const uint8_t *)p->slice_k[l], *sv = (const uint8_t *)p->slice_v[l];
+    memcpy(k + ek * pos * HEAD, sk, ek * HEAD * n);
+    g4_flush_range(KC[l], ek * pos * HEAD, ek * HEAD * n);
     for (int d = 0; d < HEAD; d++) {
-      for (int i = 0; i < n; i++) v[(size_t)d * CTX + pos + i] = p->slice_v[l][d * rows + i];
-      g4_flush_range(VC[l], sizeof(float) * ((size_t)d * CTX + pos), sizeof(float) * n);
+      memcpy(v + ev * ((size_t)d * CTX + pos), sv + ev * ((size_t)d * rows), ev * n);
+      g4_flush_range(VC[l], ev * ((size_t)d * CTX + pos), ev * n);
     }
   }
+  return 0;
 }
 
 // Where the NPU does not snoop the CPU's caches (the vendor driver's cached dma-bufs), what the CPU wrote must be
@@ -141,14 +152,14 @@ static const float *feed(const int32_t *tok, int n, int *pos) {
     for (int i = 0; i < BLK; i++) { embed(p->io[EMB] + (size_t)i * DIM, i < k ? tok[done + i] : 0); rope(p, i, *pos + i); }
     mask(p, *pos, k, BLK);
     if (run(p)) return NULL;
-    cache_update(p, *pos, k, BLK);
+    if (cache_update(p, *pos, k, BLK)) return NULL;
     *pos += k; done += k;
   }
   double t1 = g4_now_ms(); if (n > 1) { t_pre += t1 - t0; n_pre += n - 1; }
   prog *p = &P[1];
   embed(p->io[EMB], tok[n - 1]); rope(p, 0, *pos); mask(p, *pos, 1, 1);
   if (run(p)) return NULL;
-  cache_update(p, *pos, 1, 1);
+  if (cache_update(p, *pos, 1, 1)) return NULL;
   ++*pos;
   if (n > 1) t_pre += g4_now_ms() - t1; else { t_dec += g4_now_ms() - t1; n_dec++; }
   return p->io[LOGITS];
@@ -169,16 +180,46 @@ static int sample(const float *lg) {
   return idx[n - 1];
 }
 
-// the TFL3 FlatBuffers in the bundle; the TPU one is the one whose subgraphs are single edgetpu ops
-static const uint8_t *find_tflite(const uint8_t *f, size_t n, int want_tpu, size_t *size) {
+// the embedder's [vocab, DIM] table: INT8 (9) or INT4 (17)
+static int find_table(const void *tfl, size_t n, g4_tfl_tensor *t) {
+  if (!g4_tfl_find_const(tfl, n, 0, 9, 2, t) && t->shape[1] == DIM) return 8;
+  if (!g4_tfl_find_const(tfl, n, 0, 17, 2, t) && t->shape[1] == DIM && t->size >= (size_t)t->shape[0] * DIM / 2) return 4;
+  return 0;
+}
+
+// the embedder among the TFL3 FlatBuffers in the bundle (read up to the file's end: its size is unknown when all is inline)
+static int find_embedder(const uint8_t *f, size_t n, g4_tfl_tensor *t) {
+  for (size_t o = 0; o + 8 < n; o += 16)
+    if (!memcmp(f + o + 4, "TFL3", 4)) { int b = find_table(f + o, n - o, t); if (b) return b; }
+  return 0;
+}
+
+// Load the TPU programs: one tflite with both (weights as external segments, shared), or one tflite per entry point
+// whose DGC0 carries its own weights.
+static int load_programs(const uint8_t *f, size_t n) {
   for (size_t o = 0; o + 8 < n; o += 16) {
     if (memcmp(f + o + 4, "TFL3", 4)) continue;
-    size_t sz = g4_tfl_size(f + o, n - o); if (!sz) continue;
-    static g4_tfl_prog tp[4]; g4_tfl_tensor t;
-    int tpu = g4_tfl_programs(f + o, sz, 0, tp, 4) > 0;
-    if (want_tpu ? tpu : !g4_tfl_find_const(f + o, sz, 0, 9, 2, &t) && t.shape[1] == DIM) { *size = sz; return f + o; }
+    static g4_tfl_prog tp[4]; size_t sz = 0;
+    // up to the next tflite: tables can follow the last weights, so the end of the data is not the end of the file
+    for (sz = 16; o + sz + 8 < n && memcmp(f + o + sz + 4, "TFL3", 4); ) sz += 16;
+    if (o + sz + 8 >= n) sz = n - o;
+    int np = g4_tfl_programs(f + o, n - o, 0, tp, 4); if (np <= 0) continue;
+    if (tp[0].ndgc < 8 || (!tp[0].n_ext && tp[0].ndgc < 65536)) continue;   // the DISPATCH_OP wrapper
+    if (tp[0].n_ext) {
+      g4_buf *all = g4_alloc_param(D, sz); if (!all) { fprintf(stderr, "alloc %zu: %s\n", sz, g4_last_error(D)); return -1; }
+      memcpy(all->host, f + o, sz); g4_flush(all);
+      np = g4_tfl_programs(all->host, sz, all->va, tp, 4);
+    }
+    for (int i = 0; i < np; i++) {
+      g4_model *m = tp[i].n_ext ? g4_load_ext(D, tp[i].dgc, tp[i].ndgc, tp[i].ext_va, tp[i].n_ext) : g4_load(D, tp[i].dgc, tp[i].ndgc);
+      if (!m) { fprintf(stderr, "%s: load: %s\n", tp[i].name, g4_last_error(D)); return -1; }
+      const g4_info *I = g4_model_info(m); int dec = strncmp(I->in[0].name, "decode_", 7) == 0;
+      if (verbose) fprintf(stderr, "%s: %s, %d in, %d out, %d external segments\n", tp[i].name, dec ? "decode" : "prefill", I->nin, I->nout, tp[i].n_ext);
+      P[dec].m = m; P[dec].info = I;
+      if (bind(&P[dec], dec ? "decode_" : "prefill_128_")) { fprintf(stderr, "%s: bind failed (first input %s)\n", tp[i].name, I->in[0].name); return -1; }
+    }
   }
-  return NULL;
+  return 0;
 }
 
 int main(int argc, char **argv) {
@@ -204,9 +245,8 @@ int main(int argc, char **argv) {
   if (f == MAP_FAILED) { perror("mmap"); return 1; }
   double t0 = g4_now_ms();
 
-  size_t esz, tsz; const uint8_t *et = find_tflite(f, st.st_size, 0, &esz), *tt = find_tflite(f, st.st_size, 1, &tsz);
   g4_tfl_tensor E;
-  if (!et || !tt || g4_tfl_find_const(et, esz, 0, 9, 2, &E) || E.nscale != E.shape[0]) { fprintf(stderr, "not a Gemma 3 G4 bundle\n"); return 1; }
+  if (!(emb_bits = find_embedder(f, st.st_size, &E)) || E.nscale != E.shape[0]) { fprintf(stderr, "not a Gemma 3 G4 bundle\n"); return 1; }
   emb_q = E.data; emb_s = E.scale; vocab = E.shape[0];
   madvise((void *)E.data, E.size, MADV_WILLNEED);
 
@@ -214,21 +254,11 @@ int main(int argc, char **argv) {
   // for less bandwidth and decode runs at a quarter of the speed. Raised together; the environment still overrides.
   setenv("G4_WL_TPU", "6", 0); setenv("G4_WL_MEM", "6", 0); setenv("G4_PSTATE", "6", 0);
   if (!(D = g4_open())) { fprintf(stderr, "open TPU failed\n"); return 1; }
-  g4_buf *all = g4_alloc_param(D, tsz); if (!all) { fprintf(stderr, "alloc %zu: %s\n", tsz, g4_last_error(D)); return 1; }
-  memcpy(all->host, tt, tsz);
-  g4_flush(all);
-  g4_tfl_prog tp[4]; int np = g4_tfl_programs(all->host, tsz, all->va, tp, 4);
-  for (int i = 0; i < np; i++) {
-    g4_model *m = g4_load_ext(D, tp[i].dgc, tp[i].ndgc, tp[i].ext_va, tp[i].n_ext);
-    if (!m) { fprintf(stderr, "%s: load: %s\n", tp[i].name, g4_last_error(D)); return 1; }
-    const g4_info *I = g4_model_info(m);
-    int dec = strncmp(I->in[0].name, "decode_", 7) == 0;
-    P[dec].m = m; P[dec].info = I;
-    if (bind(&P[dec], dec ? "decode_" : "prefill_128_")) { fprintf(stderr, "%s: bind failed\n", tp[i].name); return 1; }
-  }
+  if (load_programs(f, st.st_size)) return 1;
   if (!P[0].m || !P[1].m || !P[1].io[LOGITS]) { fprintf(stderr, "bundle lacks prefill/decode\n"); return 1; }
   for (int i = 0; i < HEAD / 2; i++) { inv_g[i] = pow(1e6, -2.0 * i / HEAD); inv_l[i] = pow(1e4, -2.0 * i / HEAD); }
-  if (verbose) fprintf(stderr, "loaded: %d layers, vocab %d, %.0f ms\n", L, vocab, g4_now_ms() - t0);
+  if (verbose) fprintf(stderr, "loaded: %d layers, vocab %d, int%d embedder, %s K / %s V cache, %.0f ms\n", L, vocab, emb_bits,
+                       KC[0]->size == (size_t)CTX * HEAD ? "int8" : "float", VC[0]->size == (size_t)CTX * HEAD ? "int8" : "float", g4_now_ms() - t0);
 
   int bos = spm_bos(sp), eos = spm_eos(sp), eot = -1;
   { int32_t t[4]; if (spm_encode(sp, "<end_of_turn>", 13, t, 4) == 1) eot = t[0]; }
