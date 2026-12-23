@@ -767,25 +767,36 @@ void kv_mirror_rows(const ggml_tensor * node) {
         kv_mirror_put(m, ik >= 0, cell, (const float *) ((const char *) src->data + t * src->nb[1]));
     }
 }
-// llama's KV state restore (prompt cache / slot restore) wrote these cells outside the graph: re-copy them from llama's
-// cache tensors (any type with a to_float: f16, q8_0, ...). Called from llama_kv_cache::state_read_data via the registry.
+// llama's KV state restore (prompt cache / slot restore) writes cells outside the graph. The mirror has to re-copy them from
+// llama's cache tensors (any type with a to_float: f16, q8_0, ...). llama_kv_cache::state_read_data reports the cells via the
+// registry, but llama.cpp's readers may queue the tensor data and write it only when the reader is destroyed
+// (llama_io_read_host), i.e. after this call. So only note the cells here; kv_resync copies them when the next graph starts.
+struct kv_pending { const ggml_tensor * k, * v; std::vector<int64_t> cells; };
+std::vector<kv_pending> & kv_pend() { static std::vector<kv_pending> p; return p; }
 extern "C" void ggml_backend_g4npu_kv_restored(const ggml_tensor * k, const ggml_tensor * v, const int64_t * cells, int64_t n) {
     state & s = S(); if (!s.attn_on || !s.dev || n <= 0) return;
-    std::lock_guard<std::mutex> lk(s.mu); const double t0 = now_ms();
-    for (int kv = 0; kv < 2; ++kv) {
-        const ggml_tensor * t = kv == 0 ? k : v; if (!t || !t->data) continue;
-        const int il = kv_layer(t, kv == 0 ? 'k' : 'v'); if (il < 0) continue;
-        auto & m = s.kvm[il];
-        const auto * tr = ggml_get_type_traits(t->type);
-        if (t->ne[0] != 512 || is_turbo(t->type) || (t->type != GGML_TYPE_F32 && !tr->to_float)) { m.bad = true; continue; }
-        std::vector<float> row(512);
-        for (int64_t i = 0; i < n; ++i) {
-            const char * src = (const char *) t->data + cells[i] * t->nb[1];
-            if (t->type == GGML_TYPE_F32) memcpy(row.data(), src, 512 * 4); else tr->to_float(src, row.data(), 512);
-            kv_mirror_put(m, kv == 0, cells[i], row.data());
+    std::lock_guard<std::mutex> lk(s.mu);
+    kv_pend().push_back({k, v, std::vector<int64_t>(cells, cells + n)});
+}
+void kv_resync() {                                                   // s.mu is held
+    state & s = S(); auto & pend = kv_pend(); if (pend.empty()) return;
+    const double t0 = now_ms(); std::vector<float> row(512);
+    for (const auto & p : pend) {
+        for (int kv = 0; kv < 2; ++kv) {
+            const ggml_tensor * t = kv == 0 ? p.k : p.v; if (!t || !t->data) continue;
+            const int il = kv_layer(t, kv == 0 ? 'k' : 'v'); if (il < 0) continue;
+            auto & m = s.kvm[il];
+            const auto * tr = ggml_get_type_traits(t->type);
+            if (t->ne[0] != 512 || is_turbo(t->type) || (t->type != GGML_TYPE_F32 && !tr->to_float)) { m.bad = true; continue; }
+            for (int64_t c : p.cells) {
+                const char * src = (const char *) t->data + c * t->nb[1];
+                if (t->type == GGML_TYPE_F32) memcpy(row.data(), src, 512 * 4); else tr->to_float(src, row.data(), 512);
+                kv_mirror_put(m, kv == 0, c, row.data());
+            }
         }
+        s.n_resync += (long) p.cells.size();
     }
-    s.n_resync += n; s.t_resync += now_ms() - t0;
+    pend.clear(); s.t_resync += now_ms() - t0;
 }
 // FLASH_ATTN_EXT for one token from the mirror: chunk programs per segment (queued), log-sum-exp merge. false = run on the CPU.
 bool attn_npu(ggml_tensor * node) {
@@ -954,7 +965,7 @@ void be_free(ggml_backend_t backend) {
 }
 ggml_status be_graph_compute(ggml_backend_t, ggml_cgraph * cgraph) {
     state & s = S(); const double tlk = now_ms(); if (s.t_end > 0) s.t_gap += tlk - s.t_end;
-    std::lock_guard<std::mutex> lk(s.mu); const double tbe0 = now_ms(); s.t_lock += tbe0 - tlk;
+    std::lock_guard<std::mutex> lk(s.mu); kv_resync(); const double tbe0 = now_ms(); s.t_lock += tbe0 - tlk;
     // tokens in this graph: activation rows of a MUL_MAT / expert ids (decode = 1)
     int n_tok = 1;
     for (int k = 0; k < cgraph->n_nodes; ++k) { const ggml_tensor * nd = cgraph->nodes[k];
