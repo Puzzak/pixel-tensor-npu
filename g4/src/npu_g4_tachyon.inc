@@ -9,14 +9,20 @@
 // Buffers are dma-bufs registered with the service; g4_buf.va holds the service's handle, not a TPU address, except for
 // g4_alloc_param buffers: plain memory, va = the host address, so ext_va given to g4_load_ext points into this process.
 // Each graph keeps a few invocation contexts keyed by the attached buffers, so steady-state calls attach nothing.
-// Limits: ~158 programs per process (the firmware's limit; LFM2.5-8B's ~700 experts do not fit, so g4_load_view is not offered),
-// and every program's contexts, inputs and outputs are the service's: use g4_alloc_uncached for big buffers the CPU only writes
+// Limits: ~158 programs per process (the firmware's limit). Every client after the first therefore lives in a helper process, see below;
+// g4_load_view works on those. Every program's contexts, inputs and outputs are the service's: use g4_alloc_uncached for big buffers the CPU only writes
 // (KV caches), or the service cleans them from the CPU cache at every run (Gemma 3: 21.3 -> 24.4 tok/s).
 // Several processes can use the NPU at the same time this way; the kernel driver allows one.
 // An app whose targetSdk is 37 or higher must declare its NPU use in the manifest, says the service.
 // LD_LIBRARY_PATH must list /system/lib64 before /vendor/lib64 (vendor first: the client cannot reach the service and aborts).
 #include <dlfcn.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 
 typedef struct ThrContext ThrContext; typedef struct ThrGraph ThrGraph; typedef struct ThrIC ThrIC;
 typedef uint64_t ThrH;
@@ -33,15 +39,19 @@ static ThrIC *(*thrInvocationContextGet)(ThrGraph *, ThrContext *); static int (
 static int (*thrInvocationContextAttachBuffer)(ThrIC *, ThrContext *, const char *, ThrH), (*thrInvocationContextDetachBuffer)(ThrIC *, ThrContext *, const char *, ThrH);
 static int (*thrInvocationContextPrepareForInvoke)(ThrIC *, bool), (*thrInvocationContextInvokeOnce)(ThrIC *), (*thrInvocationContextWait)(ThrIC *);
 
-#define T_LANES 16                                              // invocation contexts per graph
+#define T_LANES 64                                              // invocation contexts per graph (made on demand)
 #define T_IO (2 * G4_MAX_IO)
 static const ThrH T_NONE = ~(ThrH)0;
 struct t_cont { ThrH sq; void *mem; int refs; };                // one loaded container; mem: our bytes, needed until every graph has a context
-struct t_lane { ThrIC *ic; ThrH h[T_IO]; int64_t seq; unsigned long used; };   // seq: the run in flight, -1 = idle
-struct t_model { struct t_cont *c; ThrGraph *g; struct t_lane l[T_LANES]; int nl; };
+struct t_lane { ThrIC *ic; ThrH h[T_IO]; int64_t seq; uint64_t tag; unsigned long used; };   // seq: the run in flight, -1 = idle; tag: the helper's reply
+struct t_model { struct t_cont *c; ThrGraph *g; struct t_lane *l[T_LANES]; int nl; };
+struct t_win { ThrH base, h; size_t off, len; };                // a registered window of a buffer (g4_view)
 #define T_PARAMS 64
 struct t_params { uint8_t *host; size_t size; struct t_cont *c; };   // a g4_alloc_param buffer; c: its container, if it holds a compiled tflite
-struct t_dev { ThrContext *ctx; struct t_params pb[T_PARAMS]; int npb; ThrH *hs; int nh, ch; struct t_lane *fly[G4_RING]; int nfly; unsigned long clock; char en[T_IO][8]; };
+struct t_dev { ThrContext *ctx; struct t_params pb[T_PARAMS]; int npb; ThrH *hs; int nh, ch; struct t_win *wn; int nw, cw;
+  int sock; pid_t pid; uint64_t id;                             // a client that lives in a helper process: its socket (-1: this process), the last id given out
+  int helper;                                                   // this process is a helper: a finished run is answered
+  struct t_lane *fly[G4_RING]; int nfly; unsigned long clock; char en[T_IO][8]; };
 
 static int t_bad(g4_dev *d, int st, const char *what) { if (!st) return 0; seterr(d, "tachyon: %s: %d", what, st); return 1; }
 
@@ -134,7 +144,9 @@ static size_t t_wrap(uint8_t *dst, const uint8_t *desc, size_t ndesc, const t_po
 }
 
 // ---- device and buffers
+static int h_spawn(g4_dev *d); static int t_main_env, t_clients;
 static int t_open(g4_dev *d) {
+  if (t_clients) return h_spawn(d);                             // the firmware's program limit is per process: another client = another process
   const char *lp = getenv("LD_LIBRARY_PATH"), *v = lp ? strstr(lp, "/vendor/lib64") : NULL, *s = lp ? strstr(lp, "/system/lib64") : NULL;
   if (v && (!s || v < s)) { seterr(d, "tachyon: LD_LIBRARY_PATH lists /vendor/lib64 before /system/lib64, which makes Google's client abort: put /system/lib64 first"); return -1; }
   void *L = dlopen("libedgetpu_litert.so", RTLD_NOW | RTLD_LOCAL); if (!L) L = dlopen("/vendor/lib64/libedgetpu_litert.so", RTLD_NOW | RTLD_LOCAL);
@@ -147,15 +159,18 @@ static int t_open(g4_dev *d) {
   T(thrInvocationContextInvokeOnce) T(thrInvocationContextWait)
 #undef T
   struct t_dev *t = d->t = calloc(1, sizeof *t); if (!t) return -1;
+  t->sock = -1; t_clients++;
   if (t_bad(d, thrInitialize(), "thrInitialize")) return -1;
   if (!(t->ctx = thrContextCreate())) { seterr(d, "tachyon: the compute service did not answer (thrContextCreate)"); return -1; }
   for (int i = 0; i < T_IO; i++) snprintf(t->en[i], sizeof t->en[i], "%c%d", i < G4_MAX_IO ? 'i' : 'o', i % G4_MAX_IO);
   if (t_bad(d, thrVendorSetSystemAttributeStr(t->ctx, "edgetpu_use_tpu_tachyon", "1"), "edgetpu_use_tpu_tachyon")) return -1;
-  fprintf(stderr, "libnpu_g4: using Google's Tachyon service (no root needed)\n"); return 0;
+  if (!getenv("G4_HELPER")) fprintf(stderr, "libnpu_g4: using Google's Tachyon service (no root needed)\n");
+  return 0;
 }
+static int h_give(g4_dev *d, g4_buf *b);
 static int t_buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die, int uncached) {
   (void)die;
-  if (!flags) {                                                 // a params buffer: the service never sees it, its content is copied into a container
+  if (!flags && d->t->sock < 0) {                               // a params buffer: the service never sees it, its content is copied into a container
     memset(b, 0, sizeof *b); b->fd = -1; b->tr = d->tr; b->size = size; b->len = (size + 4095) & ~(size_t)4095;
     b->host = mmap(NULL, b->len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (b->host == MAP_FAILED) { b->host = NULL; seterr(d, "mmap %zu: %s", b->len, strerror(errno)); return -1; }
@@ -164,23 +179,33 @@ static int t_buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_
     return 0;
   }
   if (heap_alloc(d, b, size, uncached)) return -1;
+  if (d->t->sock >= 0) return h_give(d, b);
   ThrH h; int fd = b->fd;
   if (t_bad(d, thrRegisterBufferWithOffset(d->t->ctx, 3 /* dma-buf */, &fd, 0, b->len, &h), "thrRegisterBuffer")) { munmap(b->host, b->len); close(b->fd); b->host = NULL; b->fd = -1; return -1; }
   if (d->t->nh == d->t->ch) { ThrH *q = realloc(d->t->hs, sizeof *q * (size_t)(d->t->ch + 256)); if (q) { d->t->hs = q; d->t->ch += 256; } }
   if (d->t->nh < d->t->ch) d->t->hs[d->t->nh++] = h;            // so that g4_close can let go of them
   b->va = h; return 0;
 }
+static void h_reply(uint64_t seq, const char *err);
 static int t_wait_lane(g4_dev *d, struct t_lane *l) {
   if (l->seq < 0) return 0;
   const int k = (int)((uint64_t)l->seq % G4_RESP), r = thrInvocationContextWait(l->ic); d->r_done[k] = 1; d->r_code[k] = r ? 1 : 0; d->r_retval[k] = 0; l->seq = -1;
+  if (d->t->helper) h_reply(l->tag, r ? "tachyon: the run failed" : NULL);
   for (int i = 0; i < d->t->nfly; i++) if (d->t->fly[i] == l) { d->t->fly[i] = d->t->fly[--d->t->nfly]; break; }
   return t_bad(d, r, "the run failed (thrInvocationContextWait)") ? -1 : 0;
 }
 static void t_drop(g4_dev *d, struct t_cont *c) { if (c && --c->refs <= 0) { thrUnloadSqContainer(d->t->ctx, c->sq); free(c->mem); free(c); } }
+static void t_detach(g4_dev *d, ThrH h) {                      // from every context that holds it
+  for (g4_model *m = d->models; m; m = m->next) for (int k = 0; k < m->t->nl; k++) for (int i = 0; i < T_IO; i++) if (m->t->l[k]->h[i] == h) {
+      t_wait_lane(d, m->t->l[k]); thrInvocationContextDetachBuffer(m->t->l[k]->ic, d->t->ctx, d->t->en[i], h); m->t->l[k]->h[i] = T_NONE; }
+}
+static void t_forget(g4_dev *d, ThrH h) { t_detach(d, h); thrUnregisterBuffer(d->t->ctx, h); }
+static void h_free(g4_dev *d, g4_buf *b);
 static void t_buf_fini(g4_dev *d, g4_buf *b) {                  // detach it from every idle context first, else the service keeps it
-  if (b->fd >= 0) {
-    for (g4_model *m = d->models; m; m = m->next) for (int k = 0; k < m->t->nl; k++) for (int i = 0; i < T_IO; i++) if (m->t->l[k].h[i] == b->va) {
-      t_wait_lane(d, &m->t->l[k]); thrInvocationContextDetachBuffer(m->t->l[k].ic, d->t->ctx, d->t->en[i], b->va); m->t->l[k].h[i] = T_NONE; }
+  if (b->fd >= 0 && d->t->sock >= 0) h_free(d, b);
+  else if (b->fd >= 0) {
+    t_detach(d, b->va);
+    for (int i = 0; i < d->t->nw; ) if (d->t->wn[i].base == b->va) { t_forget(d, d->t->wn[i].h); d->t->wn[i] = d->t->wn[--d->t->nw]; } else i++;
     thrUnregisterBuffer(d->t->ctx, b->va); for (int i = 0; i < d->t->nh; i++) if (d->t->hs[i] == b->va) { d->t->hs[i] = d->t->hs[--d->t->nh]; break; }
     munmap(b->host, b->len); close(b->fd);
   } else {
@@ -189,15 +214,18 @@ static void t_buf_fini(g4_dev *d, g4_buf *b) {                  // detach it fro
   }
   b->host = NULL; b->fd = -1;
 }
+static int h_wait(g4_dev *d, uint64_t seq);
 static int t_wait(g4_dev *d, uint64_t seq) {
+  if (d->t->sock >= 0) return h_wait(d, seq);
   for (int i = 0; i < d->t->nfly; i++) if (d->t->fly[i]->seq == (int64_t)seq) return t_wait_lane(d, d->t->fly[i]);
   const int k = (int)(seq % G4_RESP); return d->r_seq[k] == seq && d->r_done[k] && !d->r_code[k] ? 0 : (seterr(d, "tachyon: run %llu failed or is no longer tracked", (unsigned long long)seq), -1);
 }
 
 // ---- programs
 static ThrIC *t_context(g4_dev *d, struct t_model *t) {
-  struct t_lane *l = &t->l[t->nl]; l->seq = -1; for (int i = 0; i < T_IO; i++) l->h[i] = T_NONE;
-  if (!(l->ic = thrInvocationContextGet(t->g, d->t->ctx))) { seterr(d, "tachyon: the service refused the program (thrInvocationContextGet)"); return NULL; }
+  struct t_lane *l = t->l[t->nl] = calloc(1, sizeof *l); if (!l) return NULL;
+  l->seq = -1; for (int i = 0; i < T_IO; i++) l->h[i] = T_NONE;
+  if (!(l->ic = thrInvocationContextGet(t->g, d->t->ctx))) { seterr(d, "tachyon: the service refused the program (thrInvocationContextGet)"); free(l); t->l[t->nl] = NULL; return NULL; }
   t->nl++; return l->ic;
 }
 #define T_MAX 150                                               // the firmware holds ~158 programs per process, however many clients it opens
@@ -219,9 +247,9 @@ static int t_graph(g4_dev *d, g4_model *m, struct t_cont *c, const char *fn) {  
 static void t_unload(g4_dev *d, g4_model *m) {
   struct t_model *t = m->t; if (!t) return;
   for (int k = 0; k < t->nl; k++) {
-    t_wait_lane(d, &t->l[k]);
-    for (int i = 0; i < T_IO; i++) if (t->l[k].h[i] != T_NONE) thrInvocationContextDetachBuffer(t->l[k].ic, d->t->ctx, d->t->en[i], t->l[k].h[i]);
-    thrInvocationContextDelete(t->g, t->l[k].ic);
+    t_wait_lane(d, t->l[k]);
+    for (int i = 0; i < T_IO; i++) if (t->l[k]->h[i] != T_NONE) thrInvocationContextDetachBuffer(t->l[k]->ic, d->t->ctx, d->t->en[i], t->l[k]->h[i]);
+    thrInvocationContextDelete(t->g, t->l[k]->ic); free(t->l[k]);
   }
   if (t->g) thrGraphDelete(t->g);
   t_drop(d, t->c);
@@ -282,15 +310,19 @@ static int t_load_file_image(g4_dev *d, g4_model *m, const void *dgc, size_t n, 
 
 static void t_close(g4_dev *d) {                                // programs, containers, then the client
   struct t_dev *t = d->t; if (!t) return;
+  if (t->sock >= 0) { close(t->sock); waitpid(t->pid, NULL, 0); free(t); d->t = NULL; return; }   // the helper ends when its socket closes
   while (d->models) t_unload(d, d->models);
   for (int i = 0; i < t->npb; i++) t_drop(d, t->pb[i].c);
+  for (int i = 0; i < t->nw; i++) thrUnregisterBuffer(t->ctx, t->wn[i].h);
   for (int i = 0; i < t->nh; i++) thrUnregisterBuffer(t->ctx, t->hs[i]);
   if (t->ctx) thrContextDelete(t->ctx);
-  free(t->hs); free(t); d->t = NULL;
+  free(t->wn); free(t->hs); free(t); d->t = NULL;
 }
 
 // ---- runs
-static int64_t t_submit(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
+static int64_t h_submit(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out);
+static int64_t t_submit(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out, uint64_t tag) {
+  if (d->t->sock >= 0) return h_submit(d, m, in, out);
   struct t_model *t = m->t; const g4_info *I = &m->info; ThrH want[T_IO]; const int ne = I->nin + I->nout; int at[T_IO];
   for (int i = 0; i < ne; i++) {
     g4_buf *b = i < I->nin ? in[i] : out[i - I->nin]; at[i] = i < I->nin ? i : G4_MAX_IO + i - I->nin;
@@ -308,13 +340,13 @@ static int64_t t_submit(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
   }
   struct t_lane *l = NULL; int hit = 0;
   for (int k = 0; k < t->nl && !hit; k++) {
-    struct t_lane *x = &t->l[k]; if (x->seq >= 0) continue;
+    struct t_lane *x = t->l[k]; if (x->seq >= 0) continue;
     int same = 1; for (int i = 0; i < ne && same; i++) same = x->h[at[i]] == want[i];
     if (same) { l = x; hit = 1; } else if (!l || x->used < l->used) l = x;
   }
   if (!hit) {
-    if (t->nl < T_LANES) { if (!t_context(d, t)) { if (!l) return -1; } else l = &t->l[t->nl - 1]; }   // a context per set of buffers seen
-    if (!l) { l = &t->l[0]; for (int k = 1; k < t->nl; k++) if (t->l[k].seq < l->seq) l = &t->l[k]; if (t_wait_lane(d, l)) return -1; }
+    if (t->nl < T_LANES) { if (!t_context(d, t)) { if (!l) return -1; } else l = t->l[t->nl - 1]; }   // a context per set of buffers seen
+    if (!l) { l = t->l[0]; for (int k = 1; k < t->nl; k++) if (t->l[k]->seq < l->seq) l = t->l[k]; if (t_wait_lane(d, l)) return -1; }
     for (int i = 0; i < ne; i++) {
       ThrH *h = &l->h[at[i]]; const char *en = d->t->en[at[i]]; if (*h == want[i]) continue;
       if (*h != T_NONE) thrInvocationContextDetachBuffer(l->ic, d->t->ctx, en, *h);
@@ -325,10 +357,133 @@ static int64_t t_submit(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
   }
   if (d->t->nfly >= G4_RING && t_wait_lane(d, d->t->fly[0])) return -1;
   if (t_bad(d, thrInvocationContextInvokeOnce(l->ic), "thrInvocationContextInvokeOnce")) return -1;
-  const uint64_t seq = d->seq++; const int k = (int)(seq % G4_RESP); d->r_seq[k] = seq; d->r_done[k] = 0;
+  const uint64_t seq = d->seq++; const int k = (int)(seq % G4_RESP); d->r_seq[k] = seq; d->r_done[k] = 0; l->tag = tag;
   l->seq = (int64_t)seq; l->used = ++d->t->clock; d->t->fly[d->t->nfly++] = l; return (int64_t)seq;
+}
+
+// ---- more clients: helper processes. The firmware holds ~158 programs per process, so every g4_open after the first starts this program again as a
+// helper (g4_main_env, called first in main, turns it into one) that owns its own service client. Buffers are dma-bufs handed over a socket, nothing
+// is copied; loads and runs are messages, and a run is answered when it is done. The API is the same, g4_load_view included.
+enum { H_BUF = 1, H_FREE, H_LOAD, H_VIEW, H_UNLOAD, H_RUN };
+typedef struct { uint32_t op, n; uint64_t seq, a, b, c, id[T_IO]; } h_msg;
+typedef struct { uint64_t seq; int32_t bad; char err[180]; } h_ans;
+#define H_HEAD offsetof(h_msg, id)
+static int h_send(int sock, const h_msg *m, int fd) {
+  struct iovec v = { (void *)m, H_HEAD + 8 * (size_t)m->n }; union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr h; } c; struct msghdr x = { .msg_iov = &v, .msg_iovlen = 1 };
+  if (fd >= 0) { memset(&c, 0, sizeof c); x.msg_control = c.b; x.msg_controllen = sizeof c.b; struct cmsghdr *h = CMSG_FIRSTHDR(&x); h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(sizeof(int)); memcpy(CMSG_DATA(h), &fd, sizeof fd); }
+  ssize_t k; while ((k = sendmsg(sock, &x, MSG_NOSIGNAL)) < 0 && errno == EINTR) {}
+  return k == (ssize_t)v.iov_len ? 0 : -1;
+}
+static int h_recv(int sock, h_msg *m, int *fd) {                // 1 = a message, 0 = the other side is gone
+  struct iovec v = { m, sizeof *m }; union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr h; } c; struct msghdr x = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = c.b, .msg_controllen = sizeof c.b };
+  ssize_t k; while ((k = recvmsg(sock, &x, MSG_CMSG_CLOEXEC)) < 0 && errno == EINTR) {}
+  *fd = -1; struct cmsghdr *h = k > 0 ? CMSG_FIRSTHDR(&x) : NULL; if (h && h->cmsg_type == SCM_RIGHTS) memcpy(fd, CMSG_DATA(h), sizeof *fd);
+  return k >= (ssize_t)H_HEAD && m->n <= T_IO && (size_t)k == H_HEAD + 8 * (size_t)m->n;
+}
+static int h_say(g4_dev *d, const h_msg *m, int fd) { if (!h_send(d->t->sock, m, fd)) return 0; seterr(d, "tachyon: the helper process is gone (%s)", strerror(errno)); return -1; }
+static int64_t h_ask(g4_dev *d, h_msg *m, int fd) {            // a message that gets an answer: returns its seq
+  const uint64_t seq = d->seq++; const int k = (int)(seq % G4_RESP); m->seq = seq; d->r_seq[k] = seq; d->r_done[k] = 0; return h_say(d, m, fd) ? -1 : (int64_t)seq;
+}
+static int h_wait(g4_dev *d, uint64_t seq) {
+  const int k = (int)(seq % G4_RESP); if (d->r_seq[k] != seq) { seterr(d, "tachyon: run %llu is no longer tracked", (unsigned long long)seq); return -1; }
+  while (!d->r_done[k]) {
+    h_ans a; ssize_t n = recv(d->t->sock, &a, sizeof a, 0); if (n < 0 && errno == EINTR) continue;
+    if (n != sizeof a) { seterr(d, "tachyon: the helper process is gone"); return -1; }
+    const int j = (int)(a.seq % G4_RESP); d->r_done[j] = 1; d->r_code[j] = a.bad ? 1 : 0; d->r_retval[j] = 0; if (a.bad) { a.err[sizeof a.err - 1] = 0; seterr(d, "%s", a.err); }
+  }
+  return d->r_code[k] ? -1 : 0;
+}
+static int h_give(g4_dev *d, g4_buf *b) { h_msg m = { .op = H_BUF, .a = b->va = ++d->t->id, .b = b->len }; if (!h_say(d, &m, b->fd)) return 0; munmap(b->host, b->len); close(b->fd); b->host = NULL; b->fd = -1; return -1; }
+static void h_free(g4_dev *d, g4_buf *b) { h_msg m = { .op = H_FREE, .a = b->va }; h_say(d, &m, -1); munmap(b->host, b->len); close(b->fd); }
+static int h_load(g4_dev *d, g4_model *m, const void *dgc, size_t n) {
+  int fd = (int)syscall(SYS_memfd_create, "g4-program", 1u /* MFD_CLOEXEC */); if (fd < 0 || ftruncate(fd, (off_t)n)) { seterr(d, "memfd: %s", strerror(errno)); if (fd >= 0) close(fd); return -1; }
+  void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); if (p == MAP_FAILED) { seterr(d, "mmap: %s", strerror(errno)); close(fd); return -1; }
+  memcpy(p, dgc, n); munmap(p, n); h_msg q = { .op = H_LOAD, .a = m->rid = ++d->t->id, .b = n }; int64_t s = h_ask(d, &q, fd); close(fd); return s < 0 ? -1 : h_wait(d, (uint64_t)s);
+}
+static int64_t h_view(g4_dev *d, const g4_model *base, const g4_buf *params, g4_model **out) {
+  *out = NULL; g4_model *m = calloc(1, sizeof *m); if (!m) return -1;
+  m->info = base->info; m->view = 1; h_msg q = { .op = H_VIEW, .a = m->rid = ++d->t->id, .b = base->rid, .c = params->va }; int64_t s = h_ask(d, &q, -1); if (s < 0) free(m); else *out = m; return s;
+}
+static int64_t h_submit(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
+  const g4_info *I = &m->info; h_msg q = { .op = H_RUN, .n = (uint32_t)(I->nin + I->nout), .a = m->rid };
+  for (int i = 0; i < I->nin; i++) q.id[i] = in[i]->va;
+  for (int i = 0; i < I->nout; i++) q.id[I->nin + i] = out[i]->va;
+  return h_ask(d, &q, -1);
+}
+extern char **environ;
+static int h_spawn(g4_dev *d) {
+  if (!t_main_env) { seterr(d, "tachyon: a second client needs a helper process, and main() did not call g4_main_env"); return -1; }
+  int sv[2]; if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { seterr(d, "socketpair: %s", strerror(errno)); return -1; }
+  int n = 0; while (environ[n]) n++;
+  char **e = calloc((size_t)n + 4, sizeof *e), var[32], *av[2] = { "g4-helper", NULL }; if (!e) return -1;
+  snprintf(var, sizeof var, "G4_HELPER=%d", sv[1]); int k = 0; for (int i = 0; i < n; i++) if (strncmp(environ[i], "G4_TRANSPORT=", 13)) e[k++] = environ[i];
+  e[k++] = var; e[k++] = "G4_TRANSPORT=tachyon";
+  const pid_t me = getpid(), pid = fork();
+  if (!pid) { fcntl(sv[1], F_SETFD, 0); if (getppid() == me) execve("/proc/self/exe", av, e); _exit(127); }
+  free(e); close(sv[1]); if (pid < 0) { seterr(d, "fork: %s", strerror(errno)); close(sv[0]); return -1; }
+  h_ans a; if (recv(sv[0], &a, sizeof a, 0) != sizeof a || a.bad) { seterr(d, "tachyon: the helper process did not start"); close(sv[0]); waitpid(pid, NULL, 0); return -1; }
+  if (!(d->t = calloc(1, sizeof *d->t))) return -1;
+  d->t->sock = sv[0]; d->t->pid = pid; return 0;
+}
+
+// the helper's side. ids index one table; a buffer is registered at its first run and mapped at its first use as a view's params
+struct h_obj { int fd; size_t len; void *map; ThrH h; g4_model *m; };
+static g4_dev *H; static int h_sock;
+static void h_reply(uint64_t seq, const char *err) { h_ans a = { .seq = seq, .bad = err != NULL }; if (err) snprintf(a.err, sizeof a.err, "%s", err); if (send(h_sock, &a, sizeof a, MSG_NOSIGNAL) < 0) _exit(0); }
+static int h_main(int sock) {
+  h_sock = sock; prctl(PR_SET_NAME, "g4-helper"); signal(SIGINT, SIG_IGN); fcntl(sock, F_SETFD, FD_CLOEXEC);   // ctrl-C is the parent's business; its end closes the socket
+  if (!(H = g4_open())) return 1;
+  struct t_dev *t = H->t; t->helper = 1; h_reply(0, NULL); struct h_obj *o = NULL; size_t no = 0; h_msg m; int fd;
+  const char *ls = getenv("G4_HELPER_LINGER_US"); const struct timespec linger = { 0, (ls ? atol(ls) : 100) * 1000 };
+  for (;;) {
+    // One thread only: Google's client library ends the process when two threads are inside it. So take every message that is there (or comes within
+    // the linger time: runs are sent in bursts and should overlap), and only then block for the oldest run.
+    if (t->nfly) {
+      struct pollfd pf = { sock, POLLIN, 0 };
+      if (!ppoll(&pf, 1, &linger, NULL)) { struct t_lane *l = t->fly[0]; for (int i = 1; i < t->nfly; i++) if (t->fly[i]->seq < l->seq) l = t->fly[i]; t_wait_lane(H, l); continue; }
+    }
+    if (!h_recv(sock, &m, &fd)) break;
+    if (m.a >= no) { size_t k = m.a + 256; struct h_obj *q = realloc(o, k * sizeof *q); if (!q) return 1; o = q; memset(o + no, 0, (k - no) * sizeof *q); for (size_t i = no; i < k; i++) { o[i].fd = -1; o[i].h = T_NONE; } no = k; }
+    struct h_obj *x = &o[m.a];
+    if (m.op == H_BUF) { x->fd = fd; x->len = m.b; fd = -1; }
+    else if (m.op == H_FREE) { if (x->h != T_NONE) t_forget(H, x->h); if (x->map) munmap(x->map, x->len); if (x->fd >= 0) close(x->fd); x->fd = -1; x->map = NULL; x->h = T_NONE; }
+    else if (m.op == H_LOAD || m.op == H_VIEW) {
+      const char *err = NULL; const struct h_obj *b = m.op == H_VIEW && m.b < no ? &o[m.b] : NULL; struct h_obj *p = m.op == H_VIEW && m.c < no ? &o[m.c] : NULL;
+      if (m.op == H_LOAD) { x->len = m.b; x->map = mmap(NULL, m.b, PROT_READ, MAP_PRIVATE, fd, 0); if (x->map == MAP_FAILED) { x->map = NULL; err = "mmap"; } else if (!(x->m = g4_load(H, x->map, x->len))) err = g4_last_error(H); }   // kept: views are made from it
+      else if (!b || !b->m || !b->map || !p || p->fd < 0) err = "view: unknown program or buffer";
+      else {
+        if (!p->map && (p->map = mmap(NULL, p->len, PROT_READ, MAP_SHARED, p->fd, 0)) == MAP_FAILED) p->map = NULL;
+        uint8_t *img = p->map ? malloc(b->len) : NULL; const g4_info *I = &b->m->info; int np = 0; if (img) memcpy(img, b->map, b->len);
+        for (int i = 0; i < I->nseg && img; i++) if (!I->seg[i].scratch && strstr(I->seg[i].name, "params") && I->seg[i].size <= p->len) {
+          struct dma_buf_sync s = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ }; ioctl(p->fd, DMA_BUF_IOCTL_SYNC, &s); memcpy(img + I->wrapper + I->seg[i].off, p->map, (size_t)I->seg[i].size); s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ; ioctl(p->fd, DMA_BUF_IOCTL_SYNC, &s); np++; }
+        if (np != 1) err = "view: needs one params segment that fits the buffer"; else if (!(x->m = g4_load(H, img, b->len))) err = g4_last_error(H);
+        free(img);
+      }
+      h_reply(m.seq, err);
+    } else if (m.op == H_UNLOAD) { if (x->m) g4_unload(H, x->m); if (x->map) munmap(x->map, x->len); x->m = NULL; x->map = NULL; }
+    else if (m.op == H_RUN) {
+      const char *err = !x->m || (int)m.n != x->m->info.nin + x->m->info.nout ? "run: unknown program" : NULL; g4_buf bf[T_IO], *bp[T_IO];
+      for (uint32_t i = 0; i < m.n && !err; i++) {
+        struct h_obj *b = m.id[i] < no ? &o[m.id[i]] : NULL; if (!b || b->fd < 0) { err = "run: unknown buffer"; break; }
+        if (b->h == T_NONE) { int f = b->fd; if (thrRegisterBufferWithOffset(t->ctx, 3, &f, 0, b->len, &b->h)) { b->h = T_NONE; err = "run: the service refused a buffer"; break; } }
+        bf[i] = (g4_buf){ .size = b->len, .len = b->len, .va = b->h, .fd = b->fd, .tr = H->tr }; bp[i] = &bf[i];
+      }
+      if (!err && t_submit(H, x->m, bp, bp + x->m->info.nin, m.seq) < 0) err = g4_last_error(H);
+      if (err) h_reply(m.seq, err);
+    }
+    if (fd >= 0) close(fd);
+  }
+  return 0;                                                     // the parent closed its end (or ended): the service cleans up after us
 }
 void g4_params_done(g4_dev *d, g4_buf *b) {                      // every program that uses b is loaded
   if (d->t && b && b->fd < 0 && b->host) madvise(b->host, b->len, MADV_DONTNEED);   // the service has its own copy
+}
+static int t_view(g4_dev *d, const g4_buf *b, size_t off, size_t len, g4_buf *v) {   // a window = a registration of its own, kept until the buffer is freed
+  if (d->t->sock >= 0) { seterr(d, "tachyon: g4_view needs the first client"); return -1; }
+  struct t_dev *t = d->t; *v = *b; v->host = (char *)b->host + off; v->size = v->len = len;
+  for (int i = 0; i < t->nw; i++) if (t->wn[i].base == b->va && t->wn[i].off == off && t->wn[i].len == len) { v->va = t->wn[i].h; if (i) { struct t_win w = t->wn[i]; t->wn[i] = t->wn[i / 2]; t->wn[i / 2] = w; } return 0; }
+  if (t->nw == t->cw) { struct t_win *q = realloc(t->wn, sizeof *q * (size_t)(t->cw + 256)); if (!q) return -1; t->wn = q; t->cw += 256; }
+  ThrH h; int fd = b->fd; if (t_bad(d, thrRegisterBufferWithOffset(t->ctx, 3, &fd, off, len, &h), "thrRegisterBuffer (window)")) return -1;
+  t->wn[t->nw++] = (struct t_win){ b->va, h, off, len }; v->va = h; return 0;
 }
 static const struct g4_transport tachyon_transport = { .cached = 1, .open = t_open, .buf_init = t_buf_init, .buf_fini = t_buf_fini, .wait = t_wait };

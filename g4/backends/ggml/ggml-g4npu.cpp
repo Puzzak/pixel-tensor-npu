@@ -85,7 +85,7 @@ struct state {
     std::unordered_map<size_t, g4_buf *> bufs;            // I/O buffers shared by size (calls are sequential)
     int max_m = 1; wkind want = W_I4; bool hr = true; int max_slices = 16, n_resident = 0;
     bool experts = false; const tpl * t_gu = nullptr, * t_dn = nullptr; g4_model * base_gu = nullptr, * base_dn = nullptr; int n_moe = 0;
-    tpl fx; bool has_fx = false; size_t fx_off[4] = {0, 0, 0, 0}; g4_model * base_fx = nullptr; std::vector<moe_client *> mcs; int max_clients = 4;   // fused expert program
+    tpl fx; bool has_fx = false; size_t fx_off[4] = {0, 0, 0, 0}; g4_model * base_fx = nullptr; std::vector<moe_client *> mcs; int max_clients = 4; bool no_root = false;   // fused expert program
     struct view_ent { uint64_t key; g4_model * m; uint64_t used; }; std::vector<view_ent> views; uint64_t tick = 0; int max_views = 150; long v_hit = 0, v_miss = 0; std::vector<float> d1; std::unordered_map<const void *, packed_moe *> moe_cache;
     long mif_boost = 3744000, tpu_boost = 1119000000; std::string mif_orig, tpu_orig; bool boosted = false; int idle_ms = 500; std::atomic<double> last_use{0};
     bool absorb = true; ggml_backend_t cpu = nullptr; ggml_backend_set_n_threads_t set_threads = nullptr; int cpu_threads = 1, cpu_threads_batch = 1, cur_threads = 1, pin_cpu = -2, uclamp = 512; cpu_set_t orig_mask; bool have_mask = false;
@@ -212,6 +212,7 @@ bool init_state() {
         if (const char * e = getenv("G4NPU_ATTN_CHECK")) s.attn_check = atoi(e);   // recompute every NPU attention on the CPU, compare
     }
     if (const char * e = getenv("G4NPU_MAX_VIEWS")) s.max_views = std::max(2, atoi(e));
+    s.no_root = g4_no_root(s.dev); if (s.no_root) s.max_clients = 6;       // helper processes: all 704 expert views have to stay loaded (~150 per process)
     if (const char * e = getenv("G4NPU_EXPERT_CLIENTS")) s.max_clients = std::max(0, atoi(e));
     if (const char * e = getenv("G4NPU_MAX_SLICES")) s.max_slices = std::max(1, atoi(e));
     if (const char * e = getenv("G4NPU_ABSORB")) s.absorb = atoi(e) != 0;
@@ -238,7 +239,14 @@ bool init_state() {
     }
     if (const char * e = getenv("G4NPU_ASYNC")) { s.async_mask = atoi(e); s.async = s.async_mask != 0; }
     // bit 0: MUL_MAT groups, bit 1: MoE; 0: one synchronous VII round trip per call
+    if (s.no_root && s.experts && (!s.has_fx || (!(s.async_mask & 2) && s.fx.M == 1) || s.max_clients < 1)) { GGML_LOG_WARN("g4npu: without root the experts need the fused program and helper clients — they stay on the CPU\n"); s.experts = false; }
+    if (s.no_root && s.experts) {                                       // Google's service keeps its own copy of every expert's weights. Short of memory, runs can hang for seconds
+        long mb = 0; if (FILE * f = fopen("/proc/meminfo", "r")) { char l[128]; while (fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %ld", &mb) == 1) break; fclose(f); mb /= 1024; }
+        const long need = getenv("G4NPU_MIN_FREE_MB") ? atol(getenv("G4NPU_MIN_FREE_MB")) : 6500;
+        if (mb && mb < need) GGML_ABORT("g4npu: without root this model needs about %ld MB of free memory, %ld MB are free. Close some apps (or set G4NPU_MIN_FREE_MB).", need, mb);
+    }
     if (!(s.async_mask & 2) && s.fx.M == 1) s.max_clients = 0;        // the synchronous expert path runs in the main client
+    if (s.no_root) s.mif_boost = s.tpu_boost = 0;                        // sysfs clock floors need root; the service sets the clocks per program
     if (s.mif_boost > 0 && read_line(MIF_MIN).empty()) { GGML_LOG_WARN("g4npu: cannot read %s — memory-clock boost off\n", MIF_MIN); s.mif_boost = 0; }
     if (s.tpu_boost > 0 && read_line(TPU_MIN).empty()) { GGML_LOG_WARN("g4npu: cannot read %s — NPU-clock boost off\n", TPU_MIN); s.tpu_boost = 0; }
     if (s.mif_boost > 0 || s.tpu_boost > 0) {
@@ -252,6 +260,10 @@ bool init_state() {
                   n_i4, n_bf, kd.c_str(), s.want == W_I4 ? "int4" : "bf16", s.want == W_I4 ? (s.hr ? " + Hadamard" : " (no rotation)") : "", s.max_m, s.mif_boost, s.tpu_boost, s.experts ? (s.has_fx ? "; MoE experts on the NPU (rotated int4, fused expert program)" : "; MoE experts on the NPU (rotated int4, gate|up + down programs)") : "");
     return true;
 }
+#ifdef __ANDROID__
+// Without root this program restarts itself once for Google's client library and starts helper processes: both happen here, before main (see g4_main_env).
+__attribute__((constructor)) void g4npu_env(int, char ** argv) { g4_main_env(argv); }
+#endif
 bool ready() { static bool ok = init_state(); return ok; }
 
 const tpl * find_tpl(int N, int K) {          // the wanted kind first, else any; else an int4 template whose N divides N (slices)
@@ -560,8 +572,12 @@ packed_moe * pack_moe(const ggml_tensor * gate, const ggml_tensor * up, const gg
     if (s.has_fx) {                                                  // fused: one params buffer per expert
         moe_client * mc = moe_client_get(); p->mc = mc; mc->layers.push_back(p); p->vm.assign(E, nullptr); p->used.assign(E, 0);
         std::vector<int8_t> q(2048); std::vector<float> sc; std::vector<uint8_t> img(s.fx.ps);   // packed here, see pack_i4_param
+        g4_buf * pb[2] = {nullptr, nullptr}; int64_t pl[2] = {-1, -1};   // no root: two buffers in turn, one is packed while the other is loaded
+        auto loaded = [&](int e) { const int w = e & 1; if (pl[w] >= 0 && g4_finish_load(mc->dev, p->vm[e], pl[w])) GGML_ABORT("g4npu: expert load failed: %s", g4_last_error(mc->dev)); pl[w] = -1; };
+        if (s.no_root && mc->n_views + E > 148) GGML_ABORT("g4npu: %d experts for one helper process; raise G4NPU_EXPERT_CLIENTS", mc->n_views + E);
         for (int e = 0; e < E; ++e) {
-            g4_buf * b = g4_alloc(mc->dev, s.fx.ps); if (!b) GGML_ABORT("g4npu: fused params buffer allocation failed: %s", g4_last_error(mc->dev));
+            if (s.no_root && e >= 2) loaded(e - 2);
+            g4_buf * b = s.no_root && pb[e & 1] ? pb[e & 1] : g4_alloc(mc->dev, s.fx.ps); if (s.no_root) pb[e & 1] = b; if (!b) GGML_ABORT("g4npu: fused params buffer allocation failed: %s", g4_last_error(mc->dev));
             uint8_t * P = img.data(); memcpy(P, s.fx.img.data() + s.fx.po, s.fx.ps);   // keeps the constant H256 block
             auto put_i4 = [&](const tpl * t, size_t off, const std::function<void(int, int8_t *, float *)> & row, size_t soff) {
                 uint8_t * Q = P + off; memset(Q, 0x88, t->ps); uint16_t * S16 = (uint16_t *) (P + soff);
@@ -574,7 +590,9 @@ packed_moe * pack_moe(const ggml_tensor * gate, const ggml_tensor * up, const gg
             put_i4(s.t_gu, s.fx_off[0], [&](int n, int8_t * qq, float * scl) { if (n < 1792) q40_row(gate, e, n, 2048, qq, scl); else q40_row(up, e, n - 1792, 2048, qq, scl); }, s.fx_off[1]);
             put_i4(s.t_dn, s.fx_off[2], [&](int n, int8_t * qq, float * scl) { q40_row(down, e, n, 1792, qq, scl); }, s.fx_off[3]);
             memcpy(b->host, P, s.fx.ps); g4_flush(b); p->fx.push_back(b);
+            if (s.no_root) { if ((pl[e & 1] = g4_submit_load_view(mc->dev, mc->base, b, &p->vm[e])) < 0) GGML_ABORT("g4npu: expert load failed: %s", g4_last_error(mc->dev)); p->fx[e] = nullptr; mc->n_views++; }
         }
+        if (s.no_root) { for (int e = std::max(0, E - 2); e < E; ++e) loaded(e); for (g4_buf * b : pb) g4_buf_free(mc->dev, b); }
         release_src(gate); release_src(up); release_src(down);
         s.moe_cache[down->data] = p; s.t_pack += now_ms() - a;
         G4LOG("packed %s: %d experts into fused-expert params buffers in %.0f ms\n", down->name, E, now_ms() - a);
@@ -619,7 +637,14 @@ void run_moe_batched(ggml_tensor * dst, packed_moe * p) {
     struct job { int e, c0, n; int64_t rs; };
     thread_local std::vector<job> jobs; jobs.clear();
     for (int e = 0; e < E; ++e) for (int c0 = 0; c0 < (int) lst[e].size(); c0 += TM) jobs.push_back({e, c0, std::min(TM, (int) lst[e].size() - c0), -1});
-    while (mc->in.size() < jobs.size()) { g4_buf * a = g4_alloc(dev, (size_t) TM * D * 4), * b = g4_alloc(dev, (size_t) TM * D * 4); GGML_ASSERT(a && b); memset(a->host, 0, (size_t) TM * D * 4); mc->in.push_back(a); mc->out.push_back(b); }
+    // Buffer pair of each job. Without root every (expert, chunk) keeps its own for the first chunks, so an expert's program keeps meeting the same
+    // buffers and the service has nothing to re-attach; later chunks (long prompts) share a pool. Pairs are made when first used.
+    thread_local std::vector<int> bi; bi.resize(jobs.size()); constexpr int OWN = 3; int pool = E * OWN;
+    for (size_t k = 0; k < jobs.size(); ++k) { const int c = jobs[k].c0 / TM; bi[k] = !s.no_root ? (int) k : c < OWN ? jobs[k].e + E * c : pool++; }
+    for (int k : bi) {
+        if ((int) mc->in.size() <= k) { mc->in.resize(k + 1, nullptr); mc->out.resize(k + 1, nullptr); }
+        if (!mc->in[k]) { mc->in[k] = g4_alloc(dev, (size_t) TM * D * 4); mc->out[k] = g4_alloc(dev, (size_t) TM * D * 4); GGML_ASSERT(mc->in[k] && mc->out[k]); memset(mc->in[k]->host, 0, (size_t) TM * D * 4); }
+    }
     const double tv0 = now_ms();
     const int cap = dev == s.dev ? 154 - s.n_resident - (int) s.views.size() : 153;   // firmware holds ~158 graphs per client
     std::vector<int64_t> ls(E, -1); s.tick++;
@@ -632,7 +657,7 @@ void run_moe_batched(ggml_tensor * dst, packed_moe * p) {
     }
     s.t_view += now_ms() - tv0;
     for (size_t k = 0; k < jobs.size(); ++k) {                         // each chunk goes out as soon as its rows are gathered
-        job & jb = jobs[k]; g4_buf * in = mc->in[k], * out = mc->out[k]; float * h = (float *) in->host;
+        job & jb = jobs[k]; g4_buf * in = mc->in[bi[k]], * out = mc->out[bi[k]]; float * h = (float *) in->host;
         for (int r = 0; r < jb.n; ++r) memcpy(h + (size_t) r * D, xr.data() + (size_t) lst[jb.e][jb.c0 + r].first * D, (size_t) D * 4);
         if (jb.n < TM) memset(h + (size_t) jb.n * D, 0, (size_t) (TM - jb.n) * D * 4);
         g4_flush(in);
@@ -646,7 +671,7 @@ void run_moe_batched(ggml_tensor * dst, packed_moe * p) {
     for (size_t k = 0; k < jobs.size(); ++k) {                         // store each chunk while the later ones run
         const job & jb = jobs[k]; const double tr = now_ms();
         if (g4_wait(dev, jb.rs)) GGML_ABORT("g4npu: expert run failed: %s", g4_last_error(dev));
-        s.t_npu += now_ms() - tr; g4_invalidate(mc->out[k]); const float * o = (const float *) mc->out[k]->host;
+        s.t_npu += now_ms() - tr; g4_invalidate(mc->out[bi[k]]); const float * o = (const float *) mc->out[bi[k]]->host;
         for (int r = 0; r < jb.n; ++r) { const auto & tj = lst[jb.e][jb.c0 + r]; memcpy((char *) dst->data + tj.first * dst->nb[2] + tj.second * dst->nb[1], o + (size_t) r * D, (size_t) D * 4); }
     }
 }
@@ -737,7 +762,7 @@ int kv_layer(const ggml_tensor * t, char kind) {          // KV cache tensor beh
     char k = 0; int il = -1; if (t && sscanf(t->name, "cache_%c_l%d", &k, &il) == 2 && k == kind) return il; return -1;
 }
 bool is_turbo(ggml_type t) { const char * n = ggml_type_name(t); return n && strstr(n, "turbo"); }
-g4_buf view_of(const g4_buf * b, size_t off, size_t len) { g4_buf v = *b; v.host = (char *) b->host + off; v.va = b->va + off; v.size = len; v.len = len; return v; }
+g4_buf view_of(const g4_buf * b, size_t off, size_t len) { g4_buf v; if (g4_view(S().dev, b, off, len, &v)) GGML_ABORT("g4npu: %s", g4_last_error(S().dev)); return v; }
 // one row (8 heads x 64, f32) into cell `cell` of layer il's mirror (K or V half), allocating segments as the context grows
 void kv_mirror_put(state::kv_mirror & m, bool is_k, int64_t cell, const float * row) {
     state & s = S(); const int SEG = s.attn_seg; const size_t hb = (size_t) SEG * 64 * 2;

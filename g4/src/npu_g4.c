@@ -346,7 +346,7 @@ struct g4_dev {
   struct t_dev *t; g4_model *models;                     // Tachyon: the service client; the loaded programs
   char err[256];
 };
-struct g4_model { g4_info info; g4_buf dgc, desc, scr[G4_MAX_SEG]; uint64_t token; int view; struct t_model *t; g4_model *next; };   // view: dgc/desc/scr alias another model / the device
+struct g4_model { g4_info info; g4_buf dgc, desc, scr[G4_MAX_SEG]; uint64_t token; int view; struct t_model *t; uint64_t rid; g4_model *next; };   // view: dgc/desc/scr alias another model / the device
 
 double g4_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static void seterr(g4_dev *d, const char *fmt, ...) {
@@ -594,12 +594,22 @@ static int transport_open(g4_dev *d) {
   return -1;
 }
 
+int g4_no_root(const g4_dev *d) { return d->t != NULL; }
+int g4_view(g4_dev *d, const g4_buf *b, size_t off, size_t len, g4_buf *v) {
+#ifdef __ANDROID__
+  if (d->t) return t_view(d, b, off, len, v);
+#endif
+  (void)d; *v = *b; v->host = (char *)b->host + off; v->va = b->va + off; v->size = v->len = len; return 0;
+}
 void g4_main_env(char **argv) {
 #ifdef __ANDROID__
+  if (getenv("G4_HELPER")) _exit(h_main(atoi(getenv("G4_HELPER"))));   // started by h_spawn
+  t_main_env = 1;
   const char *lp = getenv("LD_LIBRARY_PATH"), *tr = getenv("G4_TRANSPORT"); int force = tr && !strcmp(tr, "tachyon");
   if ((tr && !force) || (!force && (!access("/dev/edgetpu", R_OK | W_OK) || !access("/dev/accel", F_OK)))) return;
   if (getenv("G4_ENV_SET") || (lp && !strncmp(lp, "/system/lib64", 13))) return;
-  setenv("G4_ENV_SET", "1", 1); setenv("LD_LIBRARY_PATH", "/system/lib64:/vendor/lib64", 1); execv("/proc/self/exe", argv);   // on failure go on: g4_open explains
+  char path[4096]; snprintf(path, sizeof path, "/system/lib64:/vendor/lib64%s%s", lp && *lp ? ":" : "", lp ? lp : "");   // what the user had set stays, behind
+  setenv("G4_ENV_SET", "1", 1); setenv("LD_LIBRARY_PATH", path, 1); execv("/proc/self/exe", argv);   // on failure go on: g4_open explains
 #else
   (void)argv;
 #endif
@@ -656,6 +666,7 @@ g4_model *g4_load(g4_dev *d, const void *dgc, size_t n) {
   if (g4_parse(dgc, n, &m->info, e, sizeof e)) { seterr(d, "parse: %s", e); free(m); return NULL; }
   const g4_info *I = &m->info; size_t sz = n - I->wrapper;
 #ifdef __ANDROID__
+  if (d->t && d->t->sock >= 0) { if (h_load(d, m, dgc, n)) { free(m); return NULL; } return m; }
   if (d->t) { if (t_load_file_image(d, m, dgc, n, NULL, 0)) { t_unload(d, m); free(m); return NULL; } return m; }
 #endif
   if (buf_init(d, &m->dgc, sz, 0, 0xffffffffu) || buf_init(d, &m->desc, 65536, 0, 0xffffffffu)) goto fail;
@@ -685,7 +696,10 @@ g4_buf *g4_alloc_param(g4_dev *d, size_t size) {          // params buffer, mapp
 // one VII load through the device descriptor buffer). The firmware holds ~158 graphs per client: unload views after use.
 g4_model *g4_load_view(g4_dev *d, const g4_model *base, const g4_buf *params) {
   if (!base || !params) { seterr(d, "load_view: null"); return NULL; }
-  if (d->t) { seterr(d, "load_view: not on the Tachyon service yet (each view would be one more copy of the program)"); return NULL; }
+#ifdef __ANDROID__
+  if (d->t && d->t->sock >= 0) { g4_model *v; int64_t s = h_view(d, base, params, &v); if (s < 0) return NULL; if (h_wait(d, (uint64_t)s)) { free(v); return NULL; } return v; }
+#endif
+  if (d->t) { seterr(d, "load_view: without root only on the second and later clients"); return NULL; }
   g4_model *m = calloc(1, sizeof *m); if (!m) return NULL;
   m->info = base->info; m->view = 1; m->dgc = base->dgc; m->desc = d->desc;
   for (int i = 0; i < G4_MAX_SEG; i++) m->scr[i] = base->scr[i];
@@ -719,6 +733,7 @@ g4_model *g4_load_ext(g4_dev *d, const void *dgc, size_t n, const uint64_t *ext_
   if (g4_parse_ext(dgc, n, &m->info, e, sizeof e)) { seterr(d, "parse: %s", e); free(m); return NULL; }
   const g4_info *I = &m->info; size_t sz = n - I->wrapper; int k = 0;
 #ifdef __ANDROID__
+  if (d->t && d->t->sock >= 0) { seterr(d, "load_ext: only on the first client"); free(m); return NULL; }
   if (d->t) { if (t_load_file_image(d, m, dgc, n, ext_va, n_ext)) { t_unload(d, m); free(m); return NULL; } return m; }
 #endif
   if (buf_init(d, &m->dgc, sz, 0, 0xffffffffu) || buf_init(d, &m->desc, 65536, 0, 0xffffffffu)) goto fail;
@@ -748,6 +763,7 @@ uint64_t g4_model_token(const g4_model *m) { return m->token; }
 void g4_unload(g4_dev *d, g4_model *m) {   // firmware unregister (frees one of the ~158 graph slots), then our buffers
   if (!m) return;
 #ifdef __ANDROID__
+  if (d->t && d->t->sock >= 0) { h_msg q = { .op = H_UNLOAD, .a = m->rid }; h_say(d, &q, -1); free(m); return; }
   if (d->t) { t_unload(d, m); free(m); return; }
 #endif
   if (m->token && m->desc.host) {
@@ -770,7 +786,7 @@ int g4_run(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
     ov[i].va = out[i]->va; ov[i].size = (out[i]->size + 63) & ~(uint64_t)63;
   }
 #ifdef __ANDROID__
-  if (d->t) { int64_t s = t_submit(d, m, in, out); return s < 0 ? -1 : t_wait(d, (uint64_t)s); }
+  if (d->t) { int64_t s = t_submit(d, m, in, out, 0); return s < 0 ? -1 : t_wait(d, (uint64_t)s); }
 #endif
   uint8_t t[4096]; size_t dl = g4_desc_exec(t, sizeof t, m->token, iv, I->nin, ov, I->nout);
   if (!dl) { seterr(d, "exec descriptor overflow"); return -1; }
@@ -810,7 +826,7 @@ int64_t g4_submit_run(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
     ov[i].va = out[i]->va; ov[i].size = (out[i]->size + 63) & ~(uint64_t)63;
   }
 #ifdef __ANDROID__
-  if (d->t) return t_submit(d, m, in, out);
+  if (d->t) return t_submit(d, m, in, out, 0);
 #endif
   uint8_t t[4096]; size_t dl = g4_desc_exec(t, sizeof t, m->token, iv, I->nin, ov, I->nout);
   if (!dl) { seterr(d, "exec descriptor overflow"); return -1; }
@@ -819,7 +835,10 @@ int64_t g4_submit_run(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
 }
 int64_t g4_submit_load_view(g4_dev *d, const g4_model *base, const g4_buf *params, g4_model **out) {
   *out = NULL; if (!base || !params) { seterr(d, "load_view: null"); return -1; }
-  if (d->t) { seterr(d, "load_view: not on the Tachyon service yet"); return -1; }
+#ifdef __ANDROID__
+  if (d->t && d->t->sock >= 0) return h_view(d, base, params, out);
+#endif
+  if (d->t) { seterr(d, "load_view: without root only on the second and later clients"); return -1; }
   g4_model *m = calloc(1, sizeof *m); if (!m) return -1;
   m->info = base->info; m->view = 1; m->dgc = base->dgc; m->desc = d->desc;
   for (int i = 0; i < G4_MAX_SEG; i++) m->scr[i] = base->scr[i];
@@ -844,6 +863,7 @@ int g4_wait(g4_dev *d, int64_t seq) {
 int g4_finish_load(g4_dev *d, g4_model *m, int64_t seq) { if (g4_wait(d, seq)) return -1; m->token = d->retval; return 0; }
 int64_t g4_submit_unload(g4_dev *d, g4_model *m) {    // views only (no buffers to free); frees m
   if (!m || !m->view) { seterr(d, "submit_unload: views only"); return -1; }
+  if (d->t) { g4_unload(d, m); return 0; }
   uint8_t t[256]; size_t dl = g4_desc_unload(t, sizeof t, m->token); uint8_t cl = (uint8_t)(1u << (m->info.cluster & 7)); free(m);
   if (!dl) return -1;
   return submit_desc(d, t, dl, 11, 0, cl, 0, 0);

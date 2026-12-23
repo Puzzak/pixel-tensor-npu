@@ -65,18 +65,20 @@ On the vendor driver buffers are CPU-cached: `g4_flush` / `g4_flush_range` after
 
 ## Without root (Android, Tensor G3 and G4)
 Any app and the adb shell may use the service: stock Android's own SELinux rules allow it, there is no allowlist, and the device node is
-never opened. The library loads the programs through the public vendor library `libedgetpu_litert.so`; the API is the same, except
-`g4_load_view`. Tested 2026-12-23 on a Pixel 9 Pro XL (Android 17), same binary as the direct path run as root:
+never opened. The library loads the programs through the public vendor library `libedgetpu_litert.so`; the API is the same. Tested 2026-12-23 on a Pixel 9 Pro XL (Android 17), same binary as the direct path run as root:
 
 | | without root | with root | output |
 |---|---|---|---|
 | Gemma 3 1B, decode | 24.0-24.6 tok/s | 26.1-26.9 tok/s | same text (6-turn chat, 1,058-token prompt) |
 | Gemma 3 1B, prompt of 1,058 tokens | 519-532 tok/s | 529-543 tok/s | |
 | Stable Diffusion 1.5 UNet, 4 steps, 22 programs | 5.0-5.3 s | 4.7 s | same PNG, byte for byte |
+| LFM2.5-8B-A1B in `llama-server` (`backends/ggml`, 6 helper processes), decode | 6.3-8.4 tok/s | 14.0-15.5 tok/s | same text (4 questions, greedy) |
+| LFM2.5-8B-A1B, prompt of 880 tokens | 117-119 tok/s | 177-229 tok/s | |
 | Gemma 3 1B and Stable Diffusion at the same time, two processes | 16.1 tok/s and 6.9 s | one process at a time | same text, same PNG |
 
 - **SELinux enforcing:** Gemma 3 (the G4 file and the G3 file) and Stable Diffusion as a plain app user, and one program as the adb shell user, with
   enforcing on and the phone's EdgeTPU `allow_unlisted_app` switches off: same outputs as before, no denial logged. In the same run `/dev/edgetpu-soc` was refused.
+  LFM2.5-8B-A1B the same way as the adb shell user (server and helpers), and the helper test also as a plain app user.
 - **Against Google's app:** Edge Gallery 1.0.25 with the same Gemma 3 G4 file on the NPU, same 17-token prompt, 491 tokens, on battery, three alternating rounds:
   **24.1-24.2 tok/s** here, 21.5 there. First token 323-344 ms here, 320-344 ms there.
 - **Not tested:** a phone that was never rooted (this one is), and the G3 file on a Tensor G3 through this library. Reports are welcome.
@@ -89,8 +91,16 @@ Notes:
   Gemma 3 decoded at 21.3 instead of 24.4 tok/s.
 - The service does not keep queued runs in order when one reads what the one before wrote (20-26 of 60 chains of 12 came out wrong), so `g4_submit_run` waits for
   a run it depends on. Independent runs do overlap.
-- One process can hold about 150 programs. That is the firmware's limit, and more clients in the same process do not raise it. **LFM2.5-8B-A1B needs ~700 expert
-  programs, so `backends/ggml` still needs root.**
+- One process can hold about 150 programs. That is the firmware's limit, and more clients in the same process do not raise it, but it is counted per process:
+  the first `g4_open` works in the program itself, **every further one starts a helper process** (the same executable, turned into a helper by `g4_main_env`).
+  Buffers are handed over as file descriptors and never copied. `g4_load_view` works on those clients, not on the first one.
+- **LFM2.5-8B-A1B without root is experimental** (6.3-8.4 tok/s, 14.0-15.5 with root). It keeps all its 704 expert programs loaded in 6 helpers. Google's service holds its own copy of their weights, so it needs **about 6.5 GB of free
+  memory** (tested on a 16 GB phone) and refuses to start with less: started right after another server had closed, with that one's memory not yet free, a run once hung for
+  seconds. For one word at a time it is half as fast as with root: each of the ~170 NPU calls per token is a message to the service.
+  Keep the default prompt batch (`-ub 512`): a helper takes a limited number of waiting runs (~250 answers + ~420 requests on Android), and a much larger batch could, by the code,
+  leave program and helper waiting for each other. It has not been seen; tested with an 880-token prompt.
+  With the screen off (phone dozing, on battery) both get slower: 4.2-4.7 tok/s without root, 10.1-11.4 with.
+- Google's client library ends the process if two threads call it at once: call `libnpu_g4` from one thread at a time.
 - The power levels (`G4_PSTATE`, `G4_WL_MEM`) are set per program here; 6 is the fastest, 7 and 8 are much slower.
 - An app with targetSdk 37 or higher has to declare its NPU use in the manifest, or the service refuses it (from the service's own messages, not tested).
 
@@ -102,7 +112,7 @@ out/g4desc parse model.dgc0                 # no device needed
 backends/ggml/wire_g4npu.sh <llama.cpp>     # then cmake -DGGML_G4NPU=ON; patch -p1 < backends/ggml/llama-kv-restore-hook.patch
 ```
 Backend env: `G4NPU_KERNELS=<dir with manifest.txt>` (kernels: see "Not included"), `G4NPU_EXPERTS=rot`, `G4_WL_TPU=6 G4_WL_MEM=6`, `-fa on`,
-`--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). On stock Android run it as root (the experts do not fit the no-root path).
+`--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). On stock Android it runs with or without root (without: also set `G4_PSTATE=6`, and see "Without root").
 
 ## Not included
 Compiled NPU programs. The LFM2.5-8B-A1B set for `G4NPU_KERNELS` (FC / expert / attention templates) is on Hugging Face:

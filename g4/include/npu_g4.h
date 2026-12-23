@@ -25,6 +25,7 @@ typedef struct { void *host; size_t size, len; uint64_t va; int fd;   // size = 
 // Android without root: call it first in main(). Google's client library is only visible to processes started with
 // LD_LIBRARY_PATH=/system/lib64:/vendor/lib64, so this restarts the program with it (once, and only if the device node cannot be opened).
 void g4_main_env(char **argv);
+int g4_no_root(const g4_dev *d);              // 1: this client goes through the service (its second and later clients are helper processes)
 g4_dev *g4_open(void);                         // client + cluster scratch + wake lock (VII seq 0..2)
 void g4_close(g4_dev *d);
 uint32_t g4_fw_version(g4_dev *d, int i);      // _IOR 0x1b words (G4 2026-11: 1 0 2 3); 0 with the accel driver
@@ -33,6 +34,8 @@ uint32_t g4_fw_version(g4_dev *d, int i);      // _IOR 0x1b words (G4 2026-11: 1
 g4_buf *g4_alloc(g4_dev *d, size_t size);      // I/O buffer (MAP flags 0xc)
 g4_buf *g4_alloc_uncached(g4_dev *d, size_t size);   // I/O buffer, uncached heap: CPU-written data, no flush needed
 void g4_buf_free(g4_dev *d, g4_buf *b);
+int g4_view(g4_dev *d, const g4_buf *b, size_t off, size_t len, g4_buf *v);   // *v = bytes [off, off + len) of b for a run (not for g4_buf_free). 0 ok. Runs that
+                                                     // write one view and read another that overlaps it are not kept in order without root
 void g4_flush(g4_buf *b);                      // CPU writes -> device  (DMA_BUF_SYNC END|WRITE after a START)
 void g4_flush_range(g4_buf *b, size_t off, size_t len);   // g4_flush for [off, off + len) only (cache lines, no syscall)
 void g4_invalidate(g4_buf *b);                 // device writes -> CPU  (DMA_BUF_SYNC START|READ)
