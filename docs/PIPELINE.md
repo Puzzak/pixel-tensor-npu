@@ -32,7 +32,7 @@ The idea: give Google's compiler the easiest possible input, a **full-precision 
    - At run time only **p1** swaps (`g6_bind_buf` / `g6_set_param` = SetExternalParameter idx 1). desc/p0/p2 fix the shape, so you work from a menu of shapes.
 5. **Run directly** with libnpu_g6. Root; `LD_LIBRARY_PATH=/system/lib64:/vendor/lib64` (system **before** vendor).
    - Calls: `g6_open` → `g6_load(dir)` → `g6_bind` → `g6_submit` / `g6_wait`.
-   - Env: `G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6`. Memory power state 6 and wake lock (6,6) are 2–4× faster than the defaults.
+   - Env: `G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6`. This is the default since 2026-12-23 (before, unset meant up to 5.5× slower weight reads).
    - Pad every buffer to 64 B.
    - Generic runner: `tools/run/dgc_run.c <dir> <model> <indir> <outprefix> [iters]`.
    - Every libnpu process flocks `/data/local/tmp/.npu_lock`.

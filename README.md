@@ -220,7 +220,8 @@ programs and weights for the two models above are on Hugging Face:
 | Bonsai-27B 1-bit (Tensor_G6) | [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6): `Bonsai-27B-Tensor_G6/` (+ PrismML's `Bonsai-27B-Q1_0.gguf`) | `models/bonsai27` (`bonsai_npu`) |
 
 - Library path first: `LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:$PREFIX/lib`.
-- Env: `G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6` (memory power state + wake lock: removes the clock ramp per request).
+- Memory speed: full memory power is the default since 2026-12-23 (`G6_MPS`, `G6_WL_TPU`, `G6_WL_MEM` = 6). Measured on a Pixel 11 Pro XL:
+  weights stream at ~61 GB/s (direct) and ~59 GB/s (Tachyon, no root); with the old default (`G6_MPS=-1 G6_WL_TPU=3 G6_WL_MEM=1` still selects it) at ~11 GB/s.
   Every process takes `/data/local/tmp/.npu_lock` (flock) in `g6_open` (`G6_NOLOCK=1` opts out).
 - LLM: `G6NPU_EXPERTS=rot G6NPU_ATTN=1 G6NPU_KERNELS=<dir>/Tensor_G6_kernels llama-server -m LFM2.5-8B-A1B-Tensor_G6.gguf
   -t 1 -tb 4 -C 0x3c --cpu-strict 1 -fa on -ctk turbo3 -ctv turbo3 --no-repack` (the GGUF is the recipe built by

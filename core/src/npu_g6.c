@@ -93,9 +93,9 @@ static g6_dev *direct_open(int ps) {
   if (bad(GetDefaultDeviceSpec(&fam, &ht, &dt, &cnt, &sp, &fl), "GetDefaultDeviceSpec")) return NULL;
   if (bad(CreateVirtualDevice(fam, ht, dt, cnt, sp, fl, &edev), "CreateVirtualDevice")) return NULL;
   g6_dev *d = calloc(1, sizeof *d); d->ps = ps;
-  const char *e = getenv("G6_MPS"); d->mps = e && *e ? atoi(e) : -1;           // per-request memory power state (unset: not set)
-  e = getenv("G6_WL_MEM"); int wl_mem = e && *e ? atoi(e) : 1;                // wake lock memory argument (default 1)
-  e = getenv("G6_WL_TPU"); int wl_tpu = e && *e ? atoi(e) : 3;                // wake lock TPU argument (default 3)
+  const char *e = getenv("G6_MPS"); d->mps = e && *e ? atoi(e) : 6;            // per-request memory power state (default 6 = full; -1: not set)
+  e = getenv("G6_WL_MEM"); int wl_mem = e && *e ? atoi(e) : 6;                // wake lock memory argument (default 6; 1 = weights stream at ~11 instead of ~61 GB/s)
+  e = getenv("G6_WL_TPU"); int wl_tpu = e && *e ? atoi(e) : 6;                // wake lock TPU argument (default 6)
   d->vdev = EdgeTpuDevice_GetVirtualDevice(edev); d->fac = VirtualDevice_GetBufferFactory(d->vdev);
   if (bad(VirtualDevice_CreateTpuAndMemoryWakeLock(d->vdev, wl_tpu, wl_mem, &wl), "WakeLock")) return NULL;
   if (bad(VirtualDevice_CreateAcquireWakeLockRequest(d->vdev, wl, &wr), "AcquireReq")) return NULL;
@@ -114,7 +114,7 @@ g6_dev *g6_open(int ps) {
   }
   if (t_open()) return NULL;
   g6_dev *d = calloc(1, sizeof *d); d->ps = ps; d->mps = -1;
-  { const char *e = getenv("G6_MPS"); tps = ps; tmps = e && *e ? atoi(e) : -1; }   // -> per-graph power-state annotations (~10 % faster calls)
+  { const char *e = getenv("G6_MPS"); tps = ps; tmps = e && *e ? atoi(e) : 6; }   // -> per-graph power-state annotations (~10 % faster calls)
   fprintf(stderr, "[g6eng] transport: Tachyon\n");
   return d;
 }
