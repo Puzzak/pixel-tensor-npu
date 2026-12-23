@@ -1,7 +1,9 @@
 // npu_g4.h — libnpu_g4: fully raw Tensor G4 (rio / Pixel 9) NPU runtime. Zero vendor libraries:
 // kernel driver ioctls + firmware VII commands whose descriptors (FlatBuffers) we build ourselves.
 // Models = DGC0 v5 (G3/G4 DarwiNN) files from the beta Tensor SDK / CCf, with or without the 33/34-byte cache wrapper.
-// The vendor driver needs root. One process should own the NPU at a time.
+// The vendor driver needs root, and one process should own the NPU at a time. Without root the library uses Google's Tachyon compute
+// service instead (stock Android lets every app and the adb shell use it): same API, same results, except g4_load_view.
+// Needs LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 (in that order): g4_main_env sets it. See src/npu_g4_tachyon.inc.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -20,6 +22,9 @@ typedef struct { void *host; size_t size, len; uint64_t va; int fd;   // size = 
 // ---- device
 // Uses the mainline DRM accel driver (the edgetpu node in /dev/accel) if there is one, else the vendor's /dev/edgetpu.
 // With the accel driver buffers are GEM objects the CPU and NPU see alike: g4_flush / g4_invalidate do nothing.
+// Android without root: call it first in main(). Google's client library is only visible to processes started with
+// LD_LIBRARY_PATH=/system/lib64:/vendor/lib64, so this restarts the program with it (once, and only if the device node cannot be opened).
+void g4_main_env(char **argv);
 g4_dev *g4_open(void);                         // client + cluster scratch + wake lock (VII seq 0..2)
 void g4_close(g4_dev *d);
 uint32_t g4_fw_version(g4_dev *d, int i);      // _IOR 0x1b words (G4 2026-11: 1 0 2 3); 0 with the accel driver
@@ -58,6 +63,7 @@ g4_model *g4_load_file(g4_dev *d, const char *path);
 // caller keeps mapped (one buffer can serve several models, e.g. weights shared by prefill and decode).
 g4_model *g4_load_ext(g4_dev *d, const void *dgc, size_t n, const uint64_t *ext_va, int n_ext);
 g4_buf *g4_alloc_param(g4_dev *d, size_t size);               // params buffer mapped like program memory
+void g4_params_done(g4_dev *d, g4_buf *b);                    // no more g4_load_ext from b: without root, frees this process's copy (else a no-op)
 g4_model *g4_load_view(g4_dev *d, const g4_model *base, const g4_buf *params);   // share base's program, params from `params`
                                                              // (one VII load, no copy); unload with g4_unload
 const g4_info *g4_model_info(const g4_model *m);

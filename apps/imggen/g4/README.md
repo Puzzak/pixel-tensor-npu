@@ -5,7 +5,7 @@
 ```sh
 # from the root of this repo, in Termux
 cc -O2 -I apps/imggen/g4 -I g4/include -o sd_gen_g4 apps/imggen/sd_gen.c g4/src/npu_g4.c -ldl -lm -lz
-# as root, in the folder of the model (https://huggingface.co/xThr45hx/SD15-Hyper4-Tensor_G4)
+# in the folder of the model, with or without root (https://huggingface.co/xThr45hx/SD15-Hyper4-Tensor_G4)
 ./sd_gen_g4 --models . --unet unet --vae taesd --clip clip -p "a red fox in a snowy forest" --seed 42 -o fox.png
 ```
 

@@ -13,6 +13,9 @@ typedef struct { int n, nx, ny; g4_model *m[NPIECE]; g4_buf *in[NPIECE][G4_MAX_I
   size_t xs[8], ys[8]; struct { char name[64]; g4_buf *b; } t[512]; int nt;
   int voc, dim; float *es; signed char *eq; g4_buf *eb; } g6_prog;   // text encoder: token table (tokemb.bin) applied here, the program takes embeddings
 static g4_dev *g6__d;
+#ifdef __ANDROID__
+__attribute__((constructor)) static void g6__env(int argc, char **argv) { (void)argc; g4_main_env(argv); }   // without root: see g4_main_env
+#endif
 static inline g6_dev *g6_open(int mps) {   // top power levels, as for the other G4 models; the environment overrides
   char v[8]; snprintf(v, sizeof v, "%d", mps); setenv("G4_WL_TPU", v, 0); setenv("G4_WL_MEM", v, 0); setenv("G4_PSTATE", v, 0); return g6__d = g4_open();
 }

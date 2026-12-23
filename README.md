@@ -246,6 +246,7 @@ programs and weights for the two models above are on Hugging Face:
 - Bonsai-27B: `bonsai_npu <dir>/Bonsai-27B-Q1_0.gguf <dir>/Bonsai-27B-Tensor_G6 --chat -p "..."` (root).
 - Device access: root or an app uid on the EdgeTPU allowlist (direct path), or any app uid through the Tachyon service
   (automatic when the device cannot be opened; `G6_TRANSPORT=tachyon` forces it). Keep `/system/lib64` before `/vendor/lib64`.
+  The G3/G4 library (`g4/`) does the same since 2026-12-23: see "Without root" in [`g4/README.md`](g4/README.md).
 
 Status: research-grade. Not solved yet: fewer NPU calls per token (each call costs ~0.3 ms of fixed host + firmware + driver time),
 prefill attention chunks looped inside one NPU call, other framework adapters (ONNX Runtime, ExecuTorch, MNN) on the same C ABI.

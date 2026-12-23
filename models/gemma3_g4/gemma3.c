@@ -60,7 +60,7 @@ static int bind(prog *p, const char *pfx) {
       if (l < 0 || l >= 64) return -1;
       g4_buf **c = n[9] == 'k' ? &KC[l] : &VC[l];
       if (*c && (*c)->size != I->in[k].size) { fprintf(stderr, "%s: cache size differs between prefill and decode\n", n); return -1; }
-      if (!*c && !(*c = g4_alloc(D, I->in[k].size))) return -1;
+      if (!*c && !(*c = g4_alloc_uncached(D, I->in[k].size))) return -1;
       if (l >= L) L = l + 1;
       p->in[k] = *c; continue;
     }
@@ -199,14 +199,14 @@ static int find_embedder(const uint8_t *f, size_t n, g4_tfl_tensor *t) {
 static int load_programs(const uint8_t *f, size_t n) {
   for (size_t o = 0; o + 8 < n; o += 16) {
     if (memcmp(f + o + 4, "TFL3", 4)) continue;
-    static g4_tfl_prog tp[4]; size_t sz = 0;
+    static g4_tfl_prog tp[4]; size_t sz = 0; g4_buf *all = NULL;
     // up to the next tflite: tables can follow the last weights, so the end of the data is not the end of the file
     for (sz = 16; o + sz + 8 < n && memcmp(f + o + sz + 4, "TFL3", 4); ) sz += 16;
     if (o + sz + 8 >= n) sz = n - o;
     int np = g4_tfl_programs(f + o, n - o, 0, tp, 4); if (np <= 0) continue;
     if (tp[0].ndgc < 8 || (!tp[0].n_ext && tp[0].ndgc < 65536)) continue;   // the DISPATCH_OP wrapper
     if (tp[0].n_ext) {
-      g4_buf *all = g4_alloc_param(D, sz); if (!all) { fprintf(stderr, "alloc %zu: %s\n", sz, g4_last_error(D)); return -1; }
+      all = g4_alloc_param(D, sz); if (!all) { fprintf(stderr, "alloc %zu: %s\n", sz, g4_last_error(D)); return -1; }
       memcpy(all->host, f + o, sz); g4_flush(all);
       np = g4_tfl_programs(all->host, sz, all->va, tp, 4);
     }
@@ -218,11 +218,13 @@ static int load_programs(const uint8_t *f, size_t n) {
       P[dec].m = m; P[dec].info = I;
       if (bind(&P[dec], dec ? "decode_" : "prefill_128_")) { fprintf(stderr, "%s: bind failed (first input %s)\n", tp[i].name, I->in[0].name); return -1; }
     }
+    if (all) g4_params_done(D, all);
   }
   return 0;
 }
 
 int main(int argc, char **argv) {
+  g4_main_env(argv);
   if (argc < 3) {
     fprintf(stderr, "usage: %s MODEL.litertlm TOKENIZER.spm [-p PROMPT] [-n MAX] [-t TEMP] [-k TOP_K] [-s SEED] [-v]\n", argv[0]);
     return 2;

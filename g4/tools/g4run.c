@@ -1,4 +1,4 @@
-// g4run — run DGC0 models on the Tensor G4 NPU through libnpu_g4 (fully raw, no vendor libs). Root.
+// g4run — run DGC0 models on the Tensor G4 NPU through libnpu_g4. With root: fully raw, no vendor libs; without: over Google's Tachyon service.
 // usage: g4run [-n iters] [-o outdir] [-x value] [-i in0.bin] [-I prefix] model.dgc0 [...]   (-I: input j <- <prefix>.in<j>.bin)   (-x: fill f32 inputs with value; -i: raw bytes for input 0)
 // Inputs use the same deterministic pattern as g4probe2 (the vendor-library oracle): in[i][k] = ((7k + 3i) % 17 - 8) / 8.
 // Outputs are written to <outdir>/r_<model>_<j>.bin for byte comparison with the oracle's v_<model>_<j>.bin.
@@ -13,6 +13,7 @@ static unsigned long long tpu(void) {
   if (f) { if (fscanf(f, "%llu", &v) != 1) v = 0; fclose(f); } return v;
 }
 int main(int argc, char **argv) {
+  g4_main_env(argv);
   int iters = 1, c, xset = 0, sweep = 0, rr = 0; float xv = 0; const char *od = ".", *infile = NULL, *inpre = NULL;
   while ((c = getopt(argc, argv, "n:o:x:i:I:SR")) != -1) {
     if (c == 'R') { rr = 1; continue; }

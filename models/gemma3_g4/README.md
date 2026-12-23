@@ -2,7 +2,8 @@
 
 Runs the NPU-compiled Gemma 3 1B (`Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G4.litertlm`, the G4 AOT build from
 [litert-community/Gemma3-1B-IT-Tensor-NPU](https://huggingface.co/litert-community/Gemma3-1B-IT-Tensor-NPU) by xThr45hx; the earlier `int4hadamard` file, now in `past_releases/` there, runs too)
-on a Pixel 9 (Tensor G4) through `libnpu_g4`: the same binary runs on the vendor driver and on the mainline Linux one.
+on a Pixel 9 (Tensor G4) through `libnpu_g4`: the same binary runs on the vendor driver (root), without root through Google's Tachyon
+service, and on the mainline Linux driver.
 
 It asks for the top power levels (`G4_WL_TPU`, `G4_WL_MEM` and `G4_PSTATE` at 6, as Google's Gemma runtime does) unless
 they are set already: at `libnpu_g4`'s defaults it decodes at 4.75 instead of 19.4 tok/s.
@@ -22,7 +23,7 @@ The tokenizer is `common/spm_bpe.c`; `hf2spm.py` makes its model from the Huggin
 
 ## Build and run
 
-    make                 # stock Android (Termux clang or the NDK) or mainline Linux; the driver is found at run time (Android: run it as root)
+    make                 # stock Android (Termux clang or the NDK) or mainline Linux; the driver is found at run time (Android: with or without root)
     python3 hf2spm.py Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G4.litertlm gemma3.spm
     ./gemma3 Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G4.litertlm gemma3.spm -v -p "What is the capital of France?"
     ./gemma3 Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G4.litertlm gemma3.spm      # chat: one turn per line
@@ -47,5 +48,8 @@ phone in use the last one gave 22.1 to 25.8 tok/s:
 | int4 + Hadamard (the earlier G4 file) | 19.4 tok/s | 636 tok/s |
 | w4a16 (GPTQ-OCTAV int4, float activations) | 19.9 tok/s | 569 tok/s |
 | w4a16 + int8 KV cache | 25.7 tok/s | 580 tok/s |
+
+Without root the last build decodes at 24.0-24.6 tok/s (26.1-26.9 with root, same text) and reads a 1,058-token prompt at 519-532 tok/s
+(529-543). Edge Gallery 1.0.25 decodes the same file at 21.5 tok/s. The G3 file, run on the same phone, gives the same text. See "Without root" in [`g4/README.md`](../../g4/README.md).
 
 One decode step of the earlier file is ~46 ms of NPU time, a 128-token prefill block ~176 ms. Greedy output is identical run to run.

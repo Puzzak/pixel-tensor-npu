@@ -343,9 +343,10 @@ struct g4_dev {
   uint64_t r_seq[G4_RESP], r_retval[G4_RESP]; uint32_t r_code[G4_RESP]; uint8_t r_done[G4_RESP];
   uint64_t r_job[G4_RESP];                                // accel: the kernel's job ID for each seq
   uint64_t inflight[G4_RING]; int ninfl; long n_busy;     // submitted, not yet waited; EBUSY retries
+  struct t_dev *t; g4_model *models;                     // Tachyon: the service client; the loaded programs
   char err[256];
 };
-struct g4_model { g4_info info; g4_buf dgc, desc, scr[G4_MAX_SEG]; uint64_t token; int view; };   // view: dgc/desc/scr alias another model / the device
+struct g4_model { g4_info info; g4_buf dgc, desc, scr[G4_MAX_SEG]; uint64_t token; int view; struct t_model *t; g4_model *next; };   // view: dgc/desc/scr alias another model / the device
 
 double g4_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static void seterr(g4_dev *d, const char *fmt, ...) {
@@ -357,14 +358,14 @@ uint64_t g4_last_retval(const g4_dev *d) { return d->retval; }
 uint32_t g4_fw_version(g4_dev *d, int i) { return (i >= 0 && i < 4) ? d->fw[i] : 0; }
 
 static void bsync(g4_buf *b, uint64_t fl) {
-  if (!b->tr->cached) return;
+  if (!b->tr->cached || b->fd < 0) return;
   struct dma_buf_sync s = { fl }; ioctl(b->fd, DMA_BUF_IOCTL_SYNC, &s);
 }
 void g4_flush(g4_buf *b) { bsync(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE); bsync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE); }
 // Clean just the lines written to the point of coherency, as the dma-buf sync above does for the whole buffer; Linux lets
 // user space issue DC CVAC and read CTR_EL0 on arm64. Anything else falls back to the whole-buffer sync.
 void g4_flush_range(g4_buf *b, size_t off, size_t len) {
-  if (!b->tr->cached) return;
+  if (!b->tr->cached || b->fd < 0) return;
 #if defined(__aarch64__)
   uint64_t ctr; __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
   uintptr_t line = (uintptr_t)4 << ((ctr >> 16) & 0xf), p = ((uintptr_t)b->host + off) & ~(line - 1), e = (uintptr_t)b->host + off + len;
@@ -377,7 +378,7 @@ void g4_flush_range(g4_buf *b, size_t off, size_t len) {
 void g4_invalidate(g4_buf *b) { bsync(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ); bsync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ); }
 
 static int buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die) { return d->tr->buf_init(d, b, size, flags, die, 0); }
-static void buf_fini(g4_dev *d, g4_buf *b) { if (b->fd >= 0 && b->host) d->tr->buf_fini(d, b); }
+static void buf_fini(g4_dev *d, g4_buf *b) { if (b->host && (b->fd >= 0 || d->t)) d->tr->buf_fini(d, b); }
 static void put(g4_buf *b, const void *src, size_t n) {
   bsync(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
   memcpy(b->host, src, n); if (n < b->len) memset((uint8_t *)b->host + n, 0, b->len - n);
@@ -386,7 +387,7 @@ static void put(g4_buf *b, const void *src, size_t n) {
 static uint32_t pow2(size_t n) { uint32_t p = 64; while (p < n) p <<= 1; return p; }
 
 // ---- vendor driver (/dev/edgetpu, stock Android): dma-heap buffers, VII command / response ioctls
-static int vendor_buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die, int uncached) {
+static int heap_alloc(g4_dev *d, g4_buf *b, size_t size, int uncached) {   // a dma-buf from the system heap, mapped into this process
   const char *heap = uncached ? "/dev/dma_heap/system-uncached" : "/dev/dma_heap/system";
   memset(b, 0, sizeof *b); b->fd = -1; b->tr = d->tr;
   size_t len = (size + 4095) & ~(size_t)4095; if (!len) len = 4096;
@@ -397,6 +398,11 @@ static int vendor_buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, ui
   b->fd = (int)a.fd; b->size = size; b->len = len;
   b->host = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0);
   if (b->host == MAP_FAILED) { b->host = NULL; seterr(d, "mmap dma-buf: %s", strerror(errno)); close(b->fd); b->fd = -1; return -1; }
+  return 0;
+}
+static int vendor_buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die, int uncached) {
+  if (heap_alloc(d, b, size, uncached)) return -1;
+  size_t len = b->len;
   struct map_dmabuf m = { .size = len, .dmabuf_fd = b->fd, .flags = flags, .die_index = die };
   if (ioctl(d->fd, EDGETPU_MAP_DMABUF, &m)) {
     seterr(d, "MAP_DMABUF len 0x%zx flags 0x%x: %s", len, flags, strerror(errno));
@@ -558,9 +564,18 @@ static int vii(g4_dev *d, g4_buf *desc, size_t dlen, uint8_t prio, uint8_t qos, 
   return d->tr->wait(d, (uint64_t)s);
 }
 
-// The mainline accel driver if this kernel has it, else the vendor one. G4_ACCEL_NODE names an accel node to use instead.
+#ifdef __ANDROID__
+#include "npu_g4_tachyon.inc"
+#else
+void g4_params_done(g4_dev *d, g4_buf *b) { (void)d; (void)b; }
+#endif
+// The mainline accel driver if this kernel has it, else the vendor one, else (no root) the Tachyon service. G4_ACCEL_NODE names
+// an accel node to use instead; G4_TRANSPORT=tachyon / =direct forces / forbids the service.
 static int transport_open(g4_dev *d) {
-  const char *node = getenv("G4_ACCEL_NODE");
+  const char *node = getenv("G4_ACCEL_NODE"), *want = getenv("G4_TRANSPORT");
+#ifdef __ANDROID__
+  if (want && !strcmp(want, "tachyon")) { d->tr = &tachyon_transport; return 0; }
+#endif
   d->tr = &accel_transport;
   d->fd = node ? accel_open_node(node) : accel_find();
   if (d->fd >= 0) return 0;
@@ -569,12 +584,26 @@ static int transport_open(g4_dev *d) {
   d->tr = &vendor_transport;
   d->fd = open("/dev/edgetpu", O_RDWR | O_CLOEXEC);
   if (d->fd >= 0) return 0;
+#ifdef __ANDROID__
+  if (!want || strcmp(want, "direct")) { d->tr = &tachyon_transport; return 0; }
+#endif
+  (void)want;
   if (errno != ENOENT) seterr(d, "open /dev/edgetpu: %s (run as root)", strerror(errno));
   else if (err != ENODEV) seterr(d, "open /dev/accel/accel*: %s", strerror(err));
   else seterr(d, "no edgetpu device: neither an edgetpu node in /dev/accel nor /dev/edgetpu");
   return -1;
 }
 
+void g4_main_env(char **argv) {
+#ifdef __ANDROID__
+  const char *lp = getenv("LD_LIBRARY_PATH"), *tr = getenv("G4_TRANSPORT"); int force = tr && !strcmp(tr, "tachyon");
+  if ((tr && !force) || (!force && (!access("/dev/edgetpu", R_OK | W_OK) || !access("/dev/accel", F_OK)))) return;
+  if (getenv("G4_ENV_SET") || (lp && !strncmp(lp, "/system/lib64", 13))) return;
+  setenv("G4_ENV_SET", "1", 1); setenv("LD_LIBRARY_PATH", "/system/lib64:/vendor/lib64", 1); execv("/proc/self/exe", argv);   // on failure go on: g4_open explains
+#else
+  (void)argv;
+#endif
+}
 g4_dev *g4_open(void) {
   g4_dev *d = calloc(1, sizeof *d); if (!d) return NULL;
   d->fd = d->efd0 = d->efd1 = -1; d->scratch[0].fd = d->scratch[1].fd = d->desc.fd = -1; for (int i = 0; i < G4_RING; i++) d->ring[i].fd = -1;
@@ -582,6 +611,7 @@ g4_dev *g4_open(void) {
   uint8_t t[512]; size_t n;
   if (transport_open(d)) { fprintf(stderr, "libnpu_g4: %s\n", d->err); free(d); return NULL; }
   if (d->tr->open(d)) goto fail;
+  if (d->t) return d;                                    // the service sets the device up
   for (int i = 0; i < 2; i++) {
     if (!(n = g4_desc_scratch(t, sizeof t, d->scratch[i].va, d->scratch[i].len))) goto fail;
     put(&d->desc, t, n); if (vii(d, &d->desc, n, 11, 0, (uint8_t)(1u << i), 0, 0)) goto fail;
@@ -597,6 +627,9 @@ void g4_close(g4_dev *d) {
   if (!d) return;
   for (int i = 0; i < d->nring; i++) buf_fini(d, &d->ring[i]);
   buf_fini(d, &d->desc); buf_fini(d, &d->scratch[0]); buf_fini(d, &d->scratch[1]);
+#ifdef __ANDROID__
+  if (d->t) t_close(d);
+#endif
   if (d->efd0 >= 0) close(d->efd0);
   if (d->efd1 >= 0) close(d->efd1);
   if (d->fd >= 0) close(d->fd);
@@ -622,6 +655,9 @@ g4_model *g4_load(g4_dev *d, const void *dgc, size_t n) {
   char e[200];
   if (g4_parse(dgc, n, &m->info, e, sizeof e)) { seterr(d, "parse: %s", e); free(m); return NULL; }
   const g4_info *I = &m->info; size_t sz = n - I->wrapper;
+#ifdef __ANDROID__
+  if (d->t) { if (t_load_file_image(d, m, dgc, n, NULL, 0)) { t_unload(d, m); free(m); return NULL; } return m; }
+#endif
   if (buf_init(d, &m->dgc, sz, 0, 0xffffffffu) || buf_init(d, &m->desc, 65536, 0, 0xffffffffu)) goto fail;
   put(&m->dgc, (const uint8_t *)dgc + I->wrapper, sz);
   g4_segva sv[G4_MAX_SEG];
@@ -649,6 +685,7 @@ g4_buf *g4_alloc_param(g4_dev *d, size_t size) {          // params buffer, mapp
 // one VII load through the device descriptor buffer). The firmware holds ~158 graphs per client: unload views after use.
 g4_model *g4_load_view(g4_dev *d, const g4_model *base, const g4_buf *params) {
   if (!base || !params) { seterr(d, "load_view: null"); return NULL; }
+  if (d->t) { seterr(d, "load_view: not on the Tachyon service yet (each view would be one more copy of the program)"); return NULL; }
   g4_model *m = calloc(1, sizeof *m); if (!m) return NULL;
   m->info = base->info; m->view = 1; m->dgc = base->dgc; m->desc = d->desc;
   for (int i = 0; i < G4_MAX_SEG; i++) m->scr[i] = base->scr[i];
@@ -681,6 +718,9 @@ g4_model *g4_load_ext(g4_dev *d, const void *dgc, size_t n, const uint64_t *ext_
   char e[200];
   if (g4_parse_ext(dgc, n, &m->info, e, sizeof e)) { seterr(d, "parse: %s", e); free(m); return NULL; }
   const g4_info *I = &m->info; size_t sz = n - I->wrapper; int k = 0;
+#ifdef __ANDROID__
+  if (d->t) { if (t_load_file_image(d, m, dgc, n, ext_va, n_ext)) { t_unload(d, m); free(m); return NULL; } return m; }
+#endif
   if (buf_init(d, &m->dgc, sz, 0, 0xffffffffu) || buf_init(d, &m->desc, 65536, 0, 0xffffffffu)) goto fail;
   put(&m->dgc, (const uint8_t *)dgc + I->wrapper, sz);
   static g4_segva sv[G4_MAX_SEG];
@@ -707,6 +747,9 @@ const g4_info *g4_model_info(const g4_model *m) { return &m->info; }
 uint64_t g4_model_token(const g4_model *m) { return m->token; }
 void g4_unload(g4_dev *d, g4_model *m) {   // firmware unregister (frees one of the ~158 graph slots), then our buffers
   if (!m) return;
+#ifdef __ANDROID__
+  if (d->t) { t_unload(d, m); free(m); return; }
+#endif
   if (m->token && m->desc.host) {
     uint8_t t[256]; size_t dl = g4_desc_unload(t, sizeof t, m->token);
     if (dl) { put(&m->desc, t, dl); if (vii(d, &m->desc, dl, 11, 0, (uint8_t)(1u << (m->info.cluster & 7)), 0, 0)) { /* error kept in d->err */ } }
@@ -726,6 +769,9 @@ int g4_run(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
     if (!out[i] || out[i]->len < I->out[i].size) { seterr(d, "output %d (%s) needs %u B", i, I->out[i].name, I->out[i].size); return -1; }
     ov[i].va = out[i]->va; ov[i].size = (out[i]->size + 63) & ~(uint64_t)63;
   }
+#ifdef __ANDROID__
+  if (d->t) { int64_t s = t_submit(d, m, in, out); return s < 0 ? -1 : t_wait(d, (uint64_t)s); }
+#endif
   uint8_t t[4096]; size_t dl = g4_desc_exec(t, sizeof t, m->token, iv, I->nin, ov, I->nout);
   if (!dl) { seterr(d, "exec descriptor overflow"); return -1; }
   put(&m->desc, t, dl);
@@ -763,6 +809,9 @@ int64_t g4_submit_run(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
     if (!out[i] || out[i]->len < I->out[i].size) { seterr(d, "output %d (%s) needs %u B", i, I->out[i].name, I->out[i].size); return -1; }
     ov[i].va = out[i]->va; ov[i].size = (out[i]->size + 63) & ~(uint64_t)63;
   }
+#ifdef __ANDROID__
+  if (d->t) return t_submit(d, m, in, out);
+#endif
   uint8_t t[4096]; size_t dl = g4_desc_exec(t, sizeof t, m->token, iv, I->nin, ov, I->nout);
   if (!dl) { seterr(d, "exec descriptor overflow"); return -1; }
   uint8_t cl = (uint8_t)(0x80 | (1u << (I->cluster & 7))), qos = I->cluster < 2 ? 1 : 0;
@@ -770,6 +819,7 @@ int64_t g4_submit_run(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
 }
 int64_t g4_submit_load_view(g4_dev *d, const g4_model *base, const g4_buf *params, g4_model **out) {
   *out = NULL; if (!base || !params) { seterr(d, "load_view: null"); return -1; }
+  if (d->t) { seterr(d, "load_view: not on the Tachyon service yet"); return -1; }
   g4_model *m = calloc(1, sizeof *m); if (!m) return -1;
   m->info = base->info; m->view = 1; m->dgc = base->dgc; m->desc = d->desc;
   for (int i = 0; i < G4_MAX_SEG; i++) m->scr[i] = base->scr[i];
@@ -798,5 +848,10 @@ int64_t g4_submit_unload(g4_dev *d, g4_model *m) {    // views only (no buffers 
   if (!dl) return -1;
   return submit_desc(d, t, dl, 11, 0, cl, 0, 0);
 }
-int g4_wait_all(g4_dev *d) { int rc = 0; while (d->ninfl) { uint64_t s = d->inflight[--d->ninfl]; if (d->tr->wait(d, s)) rc = -1; } return rc; }
+int g4_wait_all(g4_dev *d) {
+  int rc = 0;
+#ifdef __ANDROID__
+  while (d->t && d->t->nfly) if (t_wait_lane(d, d->t->fly[0])) rc = -1;
+#endif
+  while (d->ninfl) { uint64_t s = d->inflight[--d->ninfl]; if (d->tr->wait(d, s)) rc = -1; } return rc; }
 long g4_busy_count(const g4_dev *d) { return d->n_busy; }

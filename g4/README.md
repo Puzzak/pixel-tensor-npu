@@ -53,7 +53,9 @@ and libdl only. `backends/ggml` puts it under llama.cpp.
 1. the mainline Linux DRM accel driver, if a node in `/dev/accel` belongs to it (its DRM driver name is `edgetpu`; other
    accelerators have nodes there too). GEM buffers and SUBMIT/WAIT ioctls, the kernel owns sequence numbers and client IDs;
    [kernel tree](https://github.com/Trijal08/kernel-mainline), `drivers/accel/edgetpu`. `G4_ACCEL_NODE=<path>` forces a node.
-2. else the vendor driver (`/dev/edgetpu`) of stock Android, which needs root.
+2. else the vendor driver (`/dev/edgetpu`) of stock Android, which needs root;
+3. else, on Android **without root**, Google's Tachyon compute service (`src/npu_g4_tachyon.inc`), next section.
+   `G4_TRANSPORT=tachyon` forces it (also as root), `=direct` forbids it.
 
 On both, the wakelock (`G4_WL_TPU`/`G4_WL_MEM`) and the exec power state (`G4_PSTATE`) default to the
 vendor library's {3, 1} and 3. Google's Gemma runtime asks for the top level, 6, for all three: below it the firmware asks
@@ -61,15 +63,46 @@ for less interconnect and memory bandwidth, and Gemma 3 1B decodes at 4.75 inste
 `models/gemma3_g4` sets them to 6. Raise them together: a {6, 6} wakelock with power state 3 has stalled the firmware.
 On the vendor driver buffers are CPU-cached: `g4_flush` / `g4_flush_range` after writing, `g4_invalidate` before reading.
 
+## Without root (Android, Tensor G3 and G4)
+Any app and the adb shell may use the service: stock Android's own SELinux rules allow it, there is no allowlist, and the device node is
+never opened. The library loads the programs through the public vendor library `libedgetpu_litert.so`; the API is the same, except
+`g4_load_view`. Tested 2026-12-23 on a Pixel 9 Pro XL (Android 17), same binary as the direct path run as root:
+
+| | without root | with root | output |
+|---|---|---|---|
+| Gemma 3 1B, decode | 24.0-24.6 tok/s | 26.1-26.9 tok/s | same text (6-turn chat, 1,058-token prompt) |
+| Gemma 3 1B, prompt of 1,058 tokens | 519-532 tok/s | 529-543 tok/s | |
+| Stable Diffusion 1.5 UNet, 4 steps, 22 programs | 5.0-5.3 s | 4.7 s | same PNG, byte for byte |
+| Gemma 3 1B and Stable Diffusion at the same time, two processes | 16.1 tok/s and 6.9 s | one process at a time | same text, same PNG |
+
+- **SELinux enforcing:** Gemma 3 (the G4 file and the G3 file) and Stable Diffusion as a plain app user, and one program as the adb shell user, with
+  enforcing on and the phone's EdgeTPU `allow_unlisted_app` switches off: same outputs as before, no denial logged. In the same run `/dev/edgetpu-soc` was refused.
+- **Against Google's app:** Edge Gallery 1.0.25 with the same Gemma 3 G4 file on the NPU, same 17-token prompt, 491 tokens, on battery, three alternating rounds:
+  **24.1-24.2 tok/s** here, 21.5 there. First token 323-344 ms here, 320-344 ms there.
+- **Not tested:** a phone that was never rooted (this one is), and the G3 file on a Tensor G3 through this library. Reports are welcome.
+
+Notes:
+- `g4_open` prints `using Google's Tachyon service (no root needed)` when it goes this way.
+- Call `g4_main_env(argv)` first in `main()`: Google's client library is only visible to a process started with
+  `LD_LIBRARY_PATH=/system/lib64:/vendor/lib64` (in that order), so it restarts the program with it.
+- Use `g4_alloc_uncached` for big buffers the CPU only writes, such as KV caches. The service cleans cached ones from the CPU cache at every run:
+  Gemma 3 decoded at 21.3 instead of 24.4 tok/s.
+- The service does not keep queued runs in order when one reads what the one before wrote (20-26 of 60 chains of 12 came out wrong), so `g4_submit_run` waits for
+  a run it depends on. Independent runs do overlap.
+- One process can hold about 150 programs. That is the firmware's limit, and more clients in the same process do not raise it. **LFM2.5-8B-A1B needs ~700 expert
+  programs, so `backends/ggml` still needs root.**
+- The power levels (`G4_PSTATE`, `G4_WL_MEM`) are set per program here; 6 is the fastest, 7 and 8 are much slower.
+- An app with targetSdk 37 or higher has to declare its NPU use in the manifest, or the service refuses it (from the service's own messages, not tested).
+
 ## Build / run
 ```
 ./build.sh                                  # out/libnpu_g4.a, .so, g4run, g4desc
-su 0 -c 'out/g4run -n 10 -o /tmp model.dgc0'
+out/g4run -n 10 model.dgc0                  # without root; as root: su 0 -c 'out/g4run -n 10 -o /tmp model.dgc0'
 out/g4desc parse model.dgc0                 # no device needed
 backends/ggml/wire_g4npu.sh <llama.cpp>     # then cmake -DGGML_G4NPU=ON; patch -p1 < backends/ggml/llama-kv-restore-hook.patch
 ```
 Backend env: `G4NPU_KERNELS=<dir with manifest.txt>` (kernels: see "Not included"), `G4NPU_EXPERTS=rot`, `G4_WL_TPU=6 G4_WL_MEM=6`, `-fa on`,
-`--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). On stock Android run it as root.
+`--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). On stock Android run it as root (the experts do not fit the no-root path).
 
 ## Not included
 Compiled NPU programs. The LFM2.5-8B-A1B set for `G4NPU_KERNELS` (FC / expert / attention templates) is on Hugging Face:
