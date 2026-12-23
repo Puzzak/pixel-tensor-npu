@@ -30,6 +30,24 @@ The tokenizer is `common/spm_bpe.c`; `hf2spm.py` makes its model from the Huggin
 
 Options: `-n` max new tokens, `-t` temperature (0 = greedy, the default), `-k` top-k, `-s` seed, `-v` timings.
 
+## Pixel 8 (Tensor G3), without root
+
+The G3 build of the same model goes through the same program. **It has not run on a Tensor G3 phone through this library yet:** on a Pixel 9 it gives the
+same text as the G4 build, and on a Pixel 8a (not rooted) the file itself runs with Google's LiteRT-LM. Reports are welcome, failures too.
+
+In [Termux](https://github.com/termux/termux-app/releases) on the phone, with about 2 GB of free storage:
+
+    pkg install git clang make python curl
+    git clone https://github.com/xThr45hx-npu/pixel-tensor-npu
+    cd pixel-tensor-npu/models/gemma3_g4
+    curl -LO https://huggingface.co/litert-community/Gemma3-1B-IT-Tensor-NPU/resolve/main/Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G3.litertlm
+    make
+    python3 hf2spm.py Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G3.litertlm gemma3.spm
+    ./gemma3 Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G3.litertlm gemma3.spm -v -p "What is the capital of France?"
+
+It should print `using Google's Tachyon service (no root needed)`, then the answer and the timings (`-v`). If it stops with an error, that message and the
+output of `adb logcat -d | grep -i -E "tachyon|edgetpu"` say the most.
+
 ## Speed (Pixel 9 Pro XL)
 
 The first table was measured with the earlier `int4hadamard` file.
