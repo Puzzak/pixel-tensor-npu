@@ -241,7 +241,8 @@ static const ThrH TNONE = ~(ThrH)0;
 struct tb { ThrH h; };                                          // g6_buf.dev in Tachyon mode
 struct tprog { void *desc; size_t ndesc; void *par[8]; size_t plen[8]; int np; g6c_port in[T_NI], out[T_NI]; int nin, nout; char *dir; };
 struct tcont; struct tgraph;
-struct tlane { ThrIC *ic; ThrH h[T_NI + T_NO]; int busy; unsigned long used; };
+struct tspan { const char *lo, *hi; };                          // memory of one input / output (host addresses: views of one buffer overlap correctly)
+struct tlane { ThrIC *ic; ThrH h[T_NI + T_NO]; int busy; unsigned long used; struct tspan m[T_NI + T_NO]; int nin, ne, flying, err; };
 struct tgraph { struct tcont *c; int idx; struct tprog *p; ThrGraph *tg; struct tlane *l[T_NL]; int nl; struct tgraph *alt, *sib; };
 struct tcont { g6_buf *p1; void *own; size_t ownlen; struct tgraph *g[G6C_MAXPROG]; int ng, loaded, failed; ThrH sq; struct tcont *next; };
 static struct tcont *tconts; static unsigned long tclock; static char ten[T_NI + T_NO][8];
@@ -351,6 +352,26 @@ static int t_load(struct tcont *c) {                            // build + load 
   }
   free(m); c->loaded = 1; return 0;
 }
+// The service does NOT run queued requests in order when one reads what an earlier one writes (12-23, found on the G4: 20-26 of 60 chains of 12
+// runs wrong). So a run first waits for every run still in flight that writes what it reads or writes, or reads what it writes. Independent runs overlap.
+#define T_FLY 256
+static struct tlane *tfly[T_FLY]; static int nfly;
+static int t_finish(struct tlane *l) {                           // wait once, remember the result
+  if (l->flying) { l->err = tbad(thrInvocationContextWait(l->ic), "Wait"); l->flying = 0; for (int i = 0; i < nfly; ++i) if (tfly[i] == l) { tfly[i] = tfly[--nfly]; break; } }
+  return l->err;
+}
+static int t_conflict(const struct tlane *a, const struct tlane *b) {   // a in flight, b about to start
+  for (int i = 0; i < a->ne; ++i) for (int k = 0; k < b->ne; ++k)
+    if ((i >= a->nin || k >= b->nin) && a->m[i].lo < b->m[k].hi && b->m[k].lo < a->m[i].hi) return 1;
+  return 0;
+}
+static int t_start(struct tlane *l) {
+  static int off = -1; if (off < 0) off = getenv("G6_TACHYON_NO_ORDER") != NULL;   // TEST only: shows the problem
+  for (int i = 0; !off && i < nfly;) { if (t_conflict(tfly[i], l)) { if (t_finish(tfly[i])) return 1; i = 0; } else ++i; }
+  if (nfly == T_FLY && t_finish(tfly[0])) return 1;
+  if (tbad(thrInvocationContextInvokeOnce(l->ic), "InvokeOnce")) return 1;
+  l->flying = 1; l->err = 0; tfly[nfly++] = l; return 0;
+}
 static struct tlane *t_prepare(struct tgraph *g, g6_buf **in, int nin, g6_buf **out, int nout) {
   if (g->alt) g = g->alt;
   if (nin != g->p->nin || nout != g->p->nout) { fprintf(stderr, "[g6eng] tachyon: %s takes %d inputs / %d outputs, got %d / %d\n", g->p->dir, g->p->nin, g->p->nout, nin, nout); return NULL; }
@@ -379,6 +400,7 @@ static struct tlane *t_prepare(struct tgraph *g, g6_buf **in, int nin, g6_buf **
   }
   if (tbad(thrInvocationContextPrepareForInvoke(l->ic, false), "PrepareForInvoke")) return NULL;
 hit:
+  l->nin = nin; l->ne = ne; for (int i = 0; i < ne; ++i) { const g6_buf *b = i < nin ? in[i] : out[i - nin]; const char *lo = b->host ? (const char *)b->host : (const char *)b; l->m[i] = (struct tspan){ lo, lo + (b->host ? b->size : 1) }; }
   l->busy = 1; l->used = ++tclock; return l;
 }
 static int t_set_param(struct tgraph *g, int idx, g6_buf *b) {   // weight swap = switch to the program's graph on b's container
@@ -388,6 +410,7 @@ static int t_set_param(struct tgraph *g, int idx, g6_buf *b) {   // weight swap 
   struct tgraph *s = t_bind_buf(g->p, b); s->sib = g->sib; g->sib = s; g->alt = s; return 0;
 }
 static void t_free_graph(struct tgraph *g) {
+  for (int k = 0; k < g->nl; ++k) t_finish(g->l[k]);               // nothing of it may stay in flight
   for (int k = 0; k < g->nl; ++k) { if (g->l[k]->ic) thrInvocationContextDelete(g->tg, g->l[k]->ic); free(g->l[k]); }
   if (g->tg) thrGraphDelete(g->tg);
   struct tcont *c = g->c; int j = 0;

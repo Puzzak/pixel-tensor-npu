@@ -276,7 +276,7 @@ void *g6_prepare(g6_dev *d, void *g, g6_buf **in, int nin, g6_buf **out, int nou
   return r;
 }
 int g6_start(g6_dev *d, void *r) {
-  if (tach) { struct tlane *l = r; if (tbad(thrInvocationContextInvokeOnce(l->ic), "InvokeOnce")) { l->busy = 0; return 1; } return 0; }
+  if (tach) { struct tlane *l = r; if (t_start(l)) { l->busy = 0; return 1; } return 0; }
   return bad(VirtualDevice_Submit(d->vdev, r), "Submit");
 }
 void g6_discard(void *r) { if (!r) return; if (tach) { ((struct tlane *)r)->busy = 0; return; } Request_Free(r); }
@@ -287,7 +287,7 @@ void *g6_submit(g6_dev *d, void *g, g6_buf **in, int nin, g6_buf **out, int nout
 }
 // G6_SPIN=1: poll Request_IsCompleted before the blocking wait (skips the sleeping thread's wake-up; keeps one core busy)
 int g6_wait(void *r) {
-  if (tach) { struct tlane *l = r; int e = tbad(thrInvocationContextWait(l->ic), "Wait"); l->busy = 0; return e; }
+  if (tach) { struct tlane *l = r; int e = t_finish(l); l->busy = 0; return e; }
   static int spin = -1; if (spin < 0) { const char *e = getenv("G6_SPIN"); spin = e && *e == '1' && Request_IsCompleted; }
   if (spin) while (!(Request_IsCompleted(r) & 1)) { __asm__ volatile("yield"); }
   int e = bad(Request_Wait(r), "Wait"); Request_Free(r); return e;
