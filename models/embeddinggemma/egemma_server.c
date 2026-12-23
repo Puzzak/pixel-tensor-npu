@@ -50,7 +50,7 @@ static void sb_printf(sb *b, const char *fmt, ...) {
 }
 
 // ---------------------------------------------------------------- minimal JSON (request side)
-typedef struct { const char *p, *e; } js;
+typedef struct { const char *p, *e; int depth; } js;
 static void jws(js *j) { while (j->p < j->e && (*j->p == ' ' || *j->p == '\n' || *j->p == '\r' || *j->p == '\t')) j->p++; }
 static int hex4(const char *p) { int v = 0; for (int i = 0; i < 4; ++i) { char c = p[i]; v <<= 4; if (c >= '0' && c <= '9') v |= c - '0'; else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10; else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10; else return -1; } return v; }
 static void put_utf8(sb *b, unsigned cp) {
@@ -81,7 +81,9 @@ static int jstr(js *j, sb *out) {                     // decodes a JSON string i
   }
   if (j->p >= j->e) return -1; j->p++; return 0;
 }
-static int jskip(js *j) {                             // skip any value
+static int jskip_(js *j);
+static int jskip(js *j) { if (j->depth >= 64) return -1; ++j->depth; const int r = jskip_(j); --j->depth; return r; }   // skip any value
+static int jskip_(js *j) {
   jws(j); if (j->p >= j->e) return -1; char c = *j->p;
   if (c == '"') { sb t = {0}; int r = jstr(j, &t); free(t.s); return r; }
   if (c == '{' || c == '[') {
@@ -96,11 +98,11 @@ static int jskip(js *j) {                             // skip any value
 }
 typedef struct { sb *texts; int n; int token_input; char input_type[32]; } ereq;
 static int parse_req(const char *body, size_t len, ereq *r) {
-  js j = {body, body + len}; memset(r, 0, sizeof *r); strcpy(r->input_type, "document");
+  js j = {body, body + len, 0}; memset(r, 0, sizeof *r); strcpy(r->input_type, "document");
   jws(&j); if (j.p >= j.e || *j.p != '{') return -1; j.p++; jws(&j); if (j.p < j.e && *j.p == '}') return 0;
   for (;;) {
     sb key = {0}; jws(&j); if (jstr(&j, &key)) { free(key.s); return -1; } jws(&j); if (j.p >= j.e || *j.p != ':') { free(key.s); return -1; } j.p++; jws(&j);
-    int is_input = key.s && !strcmp(key.s, "input"), is_type = key.s && !strcmp(key.s, "input_type"); free(key.s);
+    int is_input = key.s && !strcmp(key.s, "input"); if (is_input && r->texts) { free(key.s); return -1; } int is_type = key.s && !strcmp(key.s, "input_type"); free(key.s);
     if (is_input && j.p < j.e && *j.p == '"') { r->texts = calloc(1, sizeof(sb)); r->n = 1; if (jstr(&j, &r->texts[0])) return -1; sb_put(&r->texts[0], "", 0); }
     else if (is_input && j.p < j.e && *j.p == '[') {
       j.p++; int cap = 8; r->texts = calloc(cap, sizeof(sb)); jws(&j);
@@ -120,6 +122,7 @@ static void free_req(ereq *r) { for (int i = 0; i < r->n; ++i) free(r->texts[i].
 
 // ---------------------------------------------------------------- NPU embedding (caller holds MU)
 static int embed_one(const char *text, size_t len, const char *input_type, float *out, int *ntok) {
+  if (len > (size_t)CAP * 256) { len = (size_t)CAP * 256; while (len && ((unsigned char)text[len] & 0xC0) == 0x80) --len; }
   const char *pf = !strcmp(input_type, "query") ? PFX_QUERY : PFX_DOC; size_t pl = strlen(pf);
   char *t = malloc(pl + len + 1); memcpy(t, pf, pl); memcpy(t + pl, text, len); t[pl + len] = 0;
   int32_t *tmp = malloc(sizeof(int32_t) * (pl + len + 8)); int n = spm_encode(SP, t, (int)(pl + len), tmp, (int)(pl + len + 8)); free(t);
@@ -129,14 +132,14 @@ static int embed_one(const char *text, size_t len, const char *input_type, float
   ids[0] = spm_bos(SP); memcpy(ids + 1, tmp, sizeof(int32_t) * n); ids[n + 1] = spm_eos(SP); free(tmp); *ntok = n + 2;
   if (g6_flush(b->in)) return -1;
   void *rq = g6_submit(DEV, b->g, &b->in, 1, &b->out, 1); if (!rq || g6_wait(rq)) return -1; if (g6_invalidate(b->out)) return -1;
-  const float *y = (const float *)b->out->host; double s = 0; for (int i = 0; i < DIM; ++i) s += (double)y[i] * y[i];
+  const float *y = (const float *)b->out->host; double s = 0; for (int i = 0; i < DIM; ++i) s += (double)y[i] * y[i]; if (!isfinite(s)) return -1;
   float k = s > 0 ? (float)(1.0 / sqrt(s)) : 1.f; for (int i = 0; i < DIM; ++i) out[i] = y[i] * k; return 0;
 }
 
 // ---------------------------------------------------------------- HTTP
 static int send_all(int fd, const char *p, size_t n) { while (n) { ssize_t w = send(fd, p, n, MSG_NOSIGNAL); if (w <= 0) return -1; p += w; n -= w; } return 0; }
 static int respond(int fd, int code, const sb *body, int keep) {
-  const char *msg = code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" : code == 413 ? "Payload Too Large" : "Internal Server Error";
+  const char *msg = code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 413 ? "Payload Too Large" : "Internal Server Error";
   char h[256]; int n = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: %s\r\n\r\n", code, msg, body->n, keep ? "keep-alive" : "close");
   return send_all(fd, h, n) || send_all(fd, body->s ? body->s : "", body->n);
 }
@@ -160,6 +163,11 @@ static void handle_embeddings(const char *body, size_t len, sb *out, int *code) 
 }
 // on-demand mode (EGEMMA_IDLE_EXIT=<s>): exit when no request has been active for that long, freeing the NPU buffers
 static int ACTIVE; static double LAST_MS;
+static int in_list(const char *l, const char *s, size_t n) { for (; l && *l;) { while (*l == ',' || *l == ' ') ++l; const size_t k = strcspn(l, ", "); if (k && k == n && !strncasecmp(l, s, n)) return 1; l += k; } return 0; }
+static int name_local(const char *h, size_t n) { return (n == 9 && (!strncasecmp(h, "localhost", 9) || !strncmp(h, "127.0.0.1", 9))) || (n == 5 && !strncmp(h, "[::1]", 5)); }
+static size_t name_len(const char *h) { return *h == '[' ? strcspn(h, "]\r ") + 1 : strcspn(h, ":/\r "); }
+static int origin_ok(const char *o) { const size_t n = strcspn(o, "\r "); if (in_list(getenv("EGEMMA_CORS"), o, n)) return 1; const char *h = !strncasecmp(o, "http://", 7) ? o + 7 : !strncasecmp(o, "https://", 8) ? o + 8 : NULL; return h && name_local(h, name_len(h)); }
+static int host_ok(const char *h) { const size_t n = name_len(h); char t[64]; struct in_addr a; if (!n || *h == '[' || name_local(h, n) || in_list(getenv("EGEMMA_HOSTS"), h, n)) return 1; if (n >= sizeof t) return 0; memcpy(t, h, n); t[n] = 0; return inet_pton(AF_INET, t, &a) == 1; }
 static void *conn_thread_body(void *arg);
 static void *conn_thread(void *arg) {
   __atomic_add_fetch(&ACTIVE, 1, __ATOMIC_SEQ_CST);
@@ -168,19 +176,22 @@ static void *conn_thread(void *arg) {
   return r;
 }
 static void *conn_thread_body(void *arg) {
-  int fd = (int)(intptr_t)arg; struct timeval tv = {60, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  int fd = (int)(intptr_t)arg; struct timeval tv = {60, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
   sb in = {0};
   for (;;) {
     char *hend; while (!(in.s && (hend = strstr(in.s, "\r\n\r\n")))) {
       char buf[65536]; ssize_t r = recv(fd, buf, sizeof buf, 0); if (r <= 0 || in.n > (1 << 20)) goto done; sb_put(&in, buf, r);
     }
     size_t hlen = hend - in.s + 4; char method[8] = {0}, path[256] = {0}; sscanf(in.s, "%7s %255s", method, path);
-    size_t clen = 0; int keep = 1; const char *ver = strstr(in.s, "HTTP/1.0"); if (ver && ver < hend) keep = 0;
+    size_t clen = 0; int keep = 1, deny = 0; const char *ver = strstr(in.s, "HTTP/1.0"); if (ver && ver < hend) keep = 0;
     for (char *l = strstr(in.s, "\r\n"); l && l < hend; l = strstr(l + 2, "\r\n")) {
       if (!strncasecmp(l + 2, "Content-Length:", 15)) clen = strtoul(l + 17, NULL, 10);
+      else if (!strncasecmp(l + 2, "Origin:", 7)) { const char *v = l + 9; while (*v == ' ') v++; deny |= !origin_ok(v); }
+      else if (!strncasecmp(l + 2, "Host:", 5)) { const char *v = l + 7; while (*v == ' ') v++; deny |= !host_ok(v); }
       else if (!strncasecmp(l + 2, "Connection:", 11)) { const char *v = l + 13; while (*v == ' ') v++; if (!strncasecmp(v, "close", 5)) keep = 0; else if (!strncasecmp(v, "keep-alive", 10)) keep = 1; }
     }
     sb out = {0}; int code = 200;
+    if (deny) { code = 403; err_body(&out, "web pages may not use this server (EGEMMA_CORS, EGEMMA_HOSTS)"); respond(fd, code, &out, 0); free(out.s); goto done; }
     if (clen > (64u << 20)) { code = 413; err_body(&out, "body too large"); respond(fd, code, &out, 0); free(out.s); goto done; }
     while (in.n < hlen + clen) { char buf[65536]; ssize_t r = recv(fd, buf, sizeof buf, 0); if (r <= 0) { free(out.s); goto done; } sb_put(&in, buf, r); }
     const char *body = in.s + hlen;
