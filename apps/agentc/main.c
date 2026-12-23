@@ -582,7 +582,7 @@ static int command(char *line, char ***skills, int *nskills) {
     if (g_ctx_used < 0) printf("[context: known after the next reply; %d messages]\n", cJSON_GetArraySize(g_msgs));
     else printf("[context %s/%s tokens (%.0f%%); auto-compact at %.0f%%]\n", u, c, g_m->ctx ? 100.0 * g_ctx_used / g_m->ctx : 0, g_compact_at * 100);
   } else if (!strcmp(line, "/compact")) { compact(); }
-  else if (!strcmp(line, "/clear")) {
+  else if (!strcmp(line, "/clear")) { risk_reset();
     cJSON_Delete(g_msgs); g_msgs = NULL; set_system(g_sys); new_session(); g_ctx_used = -1; snprintf(g_cwd, PATH_MAX, "%s", g_ws); printf("[new conversation]\n");
   } else if (!strcmp(line, "/skill")) {
     if (!arg) { printf("usage: /skill NAME   (files in %s/skills)\n", adir()); return 0; }
@@ -593,7 +593,7 @@ static int command(char *line, char ***skills, int *nskills) {
   } else if (!strcmp(line, "/system")) {
     const char *s = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(g_msgs, 0), "content"));
     printf("%s%s%s\n", dim(), s ? s : "", rst());
-  } else if (!strcmp(line, "/yes")) { g_yes = !g_yes; printf("[auto-approve %s]\n", g_yes ? "on" : "off"); }
+  } else if (!strcmp(line, "/yes")) { g_yes = !g_yes; printf("[auto-approve %s]%s\n", g_yes ? "on" : "off", g_yes ? " a web page or file it reads can now make it run or send anything" : ""); }
   else if (!strcmp(line, "/hear")) {   /* voice test without a mic: transcribe a wav and use it as the next message */
     if (!g_voice_on || !arg) { printf("usage (voice mode): /hear FILE.wav\n"); return 0; }
     size_t len = 0; char *path = expand_path(arg); char *w = read_whole(path, &len); free(path);

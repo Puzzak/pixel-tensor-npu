@@ -9,7 +9,11 @@ install: agentc
 	cp agentc $(HOME)/agents/build/agentc.new && mv -f $(HOME)/agents/build/agentc.new $(HOME)/agents/build/agentc
 	ln -sfn $(HOME)/agents/build/agentc $(PREFIX)/bin/agentc
 
-clean:
-	rm -f agentc
+# unit test of the approval rules (no model needed)
+test: risk_test.c risk.c util.c cJSON.c agentc.h
+	$(CC) $(CFLAGS) -o risk_test risk_test.c risk.c util.c cJSON.c -lm && ./risk_test
 
-.PHONY: install clean
+clean:
+	rm -f agentc risk_test
+
+.PHONY: install clean test

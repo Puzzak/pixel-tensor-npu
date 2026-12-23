@@ -73,21 +73,25 @@ static int spawn_capture(char *const *argv, const char *cmd, int timeout_s, size
   return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
 }
 
-static int ask(const char *question) {
+static int ask_(const char *question, const char *site, int all) {   /* site: offer "allow this site"; all = 0: no "all" (data could leave) */
   if (g_yes) return 1;
   fflush(stdout);
   FILE *tty = fopen("/dev/tty", "r+");
   if (!tty) { fprintf(stderr, "[refused: no terminal to ask; run with --yes to allow]\n"); g_declined = 1; return 0; }
-  fprintf(tty, "%s  %s [y]es / [n]o (Enter) / [a]ll for this session: %s", mag(), question, rst());
+  if (site) fprintf(tty, "%s  %s [y]es / [n]o (Enter) / always for this [s]ite: %s", mag(), question, rst());
+  else fprintf(tty, "%s  %s [y]es / [n]o (Enter)%s: %s", mag(), question, all ? " / [a]ll for this session" : "", rst());
   fflush(tty);
   char a[16] = "";
   if (!fgets(a, sizeof a, tty)) a[0] = 0;
   fclose(tty);
   if (g_interrupt) return 0;
-  if (a[0] == 'a' || a[0] == 'A') { g_yes = 1; return 1; }
+  if (site && (a[0] == 's' || a[0] == 'S')) { allow_site(site); return 1; }
+  if (all && (a[0] == 'a' || a[0] == 'A')) { g_yes = 1; return 1; }
   if (a[0] == 'y' || a[0] == 'Y') return 1;
   g_declined = 1; return 0;
 }
+
+static int ask(const char *question) { return ask_(question, NULL, 1); }
 
 static void preview(const char *s, int max_lines) {
   int lines = 0; const char *p = s;
@@ -104,9 +108,10 @@ static cJSON *t_shell(const char *cmd) {
   if (!cmd || !*cmd) return err("empty command");
   printf("%s$ %s%s\n", mag(), cmd, rst());
   char why[200] = "";
-  if (!g_yes && cmd_needs_ok(cmd, why, sizeof why)) {
+  const int need = cmd_needs_ok(cmd, why, sizeof why); const risk_info ri = g_risk;   /* checked with /yes too: it also tells what comes in */
+  if (!g_yes && need) {
     printf("%s  ! %s%s\n", mag(), why, rst());
-    if (!ask("run it?")) return err("the user declined to run this command; wait for their instructions");
+    if (!ask_("run it?", ri.site_only ? ri.site : NULL, !g_tainted && !strstr(why, "network"))) return err("the user declined to run this command; wait for their instructions");
   }
   /* keep the directory between calls like a terminal: record where the command ended */
   char cwdf[PATH_MAX + 32]; snprintf(cwdf, sizeof cwdf, "%s/cwd.%d", adir(), (int)getpid());
@@ -118,6 +123,7 @@ static cJSON *t_shell(const char *cmd) {
   cJSON *r = cJSON_CreateObject();
   cJSON_AddNumberToObject(r, "exit_code", rc);
   cJSON_AddStringToObject(r, "output", out ? out : "");
+  if (ri.net || ri.reads_out || need) g_tainted = 1;   /* its output may hold text written by others */
   char *nd = read_whole(cwdf, NULL); unlink(cwdf);
   if (nd) {
     size_t l = strlen(nd); while (l && (nd[l - 1] == '\n' || nd[l - 1] == '\r')) nd[--l] = 0;
@@ -144,6 +150,7 @@ static cJSON *t_read(const char *path, int offset, int limit) {
   if (stat(p, &st)) { char m[300]; snprintf(m, sizeof m, "%s: %s", p, strerror(errno)); free(p); return err(m); }
   if (S_ISDIR(st.st_mode)) { free(p); return err("that is a directory; use run_shell with ls"); }
   if (st.st_size > 16 << 20) { free(p); return err("file larger than 16 MB; use run_shell with head/grep"); }
+  if (path_is_outside(p)) g_tainted = 1;
   size_t len = 0; char *d = read_whole(p, &len); free(p);
   if (!d) return err(strerror(errno));
   if (memchr(d, 0, len)) { free(d); return err("binary file"); }

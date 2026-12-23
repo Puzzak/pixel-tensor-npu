@@ -39,6 +39,12 @@ extern char g_ws[];        /* the agent's workspace: commands start there; chang
 /* risk.c */
 int  cmd_needs_ok(const char *cmd, char *why, size_t n);
 int  path_needs_ok(const char *path, int edit);
+typedef struct { int net, reads_out, site_only; char site[160]; } risk_info;   /* about the last command checked by cmd_needs_ok */
+extern risk_info g_risk;
+extern int g_tainted;                    /* text from outside (web, files outside the workspace, messages) is in the conversation */
+void allow_site(const char *host);       /* no more questions for this site until /clear */
+void risk_reset(void);
+int  path_is_outside(const char *path);
 void set_workspace(const char *dir);     /* set when the user declines a tool; the turn ends after this round */
 extern size_t g_out_max;
 
