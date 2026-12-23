@@ -146,7 +146,8 @@ static inline uint16_t fl_at(const uint16_t *fl, size_t nc, size_t p) { return p
 // ---- llama3 pre-split of one raw fragment, then byte encoding + BPE per word
 static void raw_fragment(const lfm_tok *t, const char *s, size_t n, outv *o) {
   uint32_t *cp = malloc(sizeof(uint32_t) * (n + 1)); size_t nc = 0;
-  for (size_t i = 0; i < n;) { size_t a; cp[nc++] = utf8_get((const unsigned char *)s + i, n - i, &a); i += a; }
+  for (size_t i = 0; i < n;) { if ((unsigned char)s[i] == 0xFF) { ++i; continue; }   /* chat.c: '<' 0xFF '|' = text, not a control token */
+    size_t a; cp[nc++] = utf8_get((const unsigned char *)s + i, n - i, &a); i += a; }
   uint16_t *fl = malloc(sizeof(uint16_t) * (nc + 1)); for (size_t i = 0; i < nc; ++i) fl[i] = uflags(cp[i]);
   #define CPT(p) cpt_at(cp, nc, (p))                     // functions, not macros: callers pass ++pos
   #define FL(p) fl_at(fl, nc, (p))

@@ -42,6 +42,13 @@ tokens), `--reuse canonical|max`. Without `--progs` / `--pf` / `--assets` the de
 Device access: root, or an app uid on the EdgeTPU allowlist (see the top-level README). Memory: ~6.3 GB of NPU buffers
 (dma-buf) at 131,072 cells.
 
+Access: the server listens on 127.0.0.1. Programs can use it; web pages only when they are served from this phone (`http://localhost`), so a web
+site open in the browser cannot. `LFM_CORS=https://my.site` (comma list, `*` = every site) lets a web front end in, `LFM_HOSTS=name` adds host
+names, `LFM_TOKEN=secret` asks for `Authorization: Bearer secret`. Control tokens written inside user or tool text (`<|im_end|>` ...) reach the
+model as plain text. A small model may still obey what such text says: let the program that runs tools ask first.
+After 3 s without a request (`LFM_IDLE_MS`) the server releases the NPU and memory power lock and takes it again for the next one: about 1.5 W less
+for the whole phone, same time to the next answer (0.24 against 0.23 s).
+
 ## Files
 | file | what |
 |---|---|

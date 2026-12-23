@@ -377,6 +377,7 @@ lfm_engine *lfm_open(const lfm_opts *o) {
   return e;
 }
 int lfm_ctx_max(const lfm_engine *e) { return e->ctx; }
+void lfm_wake(lfm_engine *e, int on) { g6_wake(e->d, on); }
 int lfm_n_past(const lfm_engine *e) { return e->n_past; }
 const int32_t *lfm_history(const lfm_engine *e) { return e->hist; }
 int lfm_n_vocab(const lfm_engine *e) { (void)e; return NV; }

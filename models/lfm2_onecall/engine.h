@@ -19,6 +19,7 @@ typedef struct {
 
 lfm_engine *lfm_open(const lfm_opts *o);
 int lfm_ctx_max(const lfm_engine *e);
+void lfm_wake(lfm_engine *e, int on);   // hold (1) / release (0) the NPU + memory power lock; call 0 only between requests, 1 before the next one
 int lfm_n_past(const lfm_engine *e);
 const int32_t *lfm_history(const lfm_engine *e);   // the n_past token ids in the state
 // Evaluate ids[0..n) at positions n_past.. (batched prefill when n >= pf_min). Afterwards the logits of the last id are ready.
