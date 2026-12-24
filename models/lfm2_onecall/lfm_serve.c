@@ -2,7 +2,7 @@
 // llama-server's chat behaviour: same chat template (chat.c), thinking OFF by default with the <think> token banned, reasoning_effort
 // levels (none / minimal 64 / low 256 / medium 1024 / high+ unlimited budget), the LFM2 output split (reasoning_content, content,
 // tool_calls), llama.cpp sampler order and launcher defaults (temp 0.2, top_k 80, top_p 0.95, min_p 0.05, repeat 1.05 over 64),
-// prompt-prefix reuse across requests (engine snapshots). One request at a time. Context: lfm_ctx_max() tokens.
+// a chat page at / (webui.html), prompt-prefix reuse across requests (engine snapshots). One request at a time. Context: lfm_ctx_max() tokens.
 //   lfm_serve [--host 127.0.0.1] [--port 8102] [--progs DIR] [--pf DIR] [--assets DIR] [--alias NAME] [--template 8b|24b]
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -32,6 +32,11 @@ enum { T_EOT = 124895, T_IM_END = 124900, T_THINK = 124901, T_THINK_END = 124902
 static lfm_engine *E; static lfm_tok *TK; static const char *ALIAS = "lfm2.5-8b-a1b"; static int TMPL = 0;   /* chat template: 0 = 8B G6 v2, 1 = 24B (--template 24b) */ static float *WORK; static int NVOC;
 static int REUSE = 0;   // 0 canonical (request-deterministic), 1 longest common prefix (--reuse max)
 
+// The chat page (webui.html), served at /. It is one file, uses only this server and keeps its chats in the browser.
+#ifndef WEBUI
+#define WEBUI "webui.html"
+#endif
+__asm__(".section .rodata\n.balign 16\nwebui:\n.incbin \"" WEBUI "\"\nwebui_end:\n.byte 0\n.previous\n"); extern const char webui[], webui_end[];
 typedef struct { int fd, failed; char method[8], path[1024]; char *body; size_t body_len; char origin[256], host[256]; int auth; } req;
 static volatile sig_atomic_t g_stop;
 // Who may use this server: programs (they send no Origin header), pages served from this phone (http://localhost or 127.0.0.1, any port) and the
@@ -241,6 +246,10 @@ static void handle_chat(req *r) {
 static void handle(req *r) {
   char *q = strchr(r->path, '?'); if (q) *q = 0;
   if (!origin_ok(r->origin) || !host_ok(r->host)) { r->origin[0] = 0; send_err(r, 403, "this web page may not use the server (see LFM_CORS, LFM_HOSTS)"); return; }
+  if (!strcmp(r->method, "GET") && (!strcmp(r->path, "/") || !strcmp(r->path, "/index.html"))) {   // no token needed: the page holds nothing private, its requests do need it
+    const long n = (long)(webui_end - webui); send_head(r, 200, "text/html; charset=utf-8", n, "Cache-Control: no-cache\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+      "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"); send_all(r, webui, (size_t)n); return; }
+  if (!strcmp(r->method, "GET") && !strcmp(r->path, "/favicon.ico")) { send_head(r, 204, NULL, 0, NULL); return; }
   if (!r->auth && strcmp(r->method, "OPTIONS") && strcmp(r->path, "/health")) { send_err(r, 401, "token needed (Authorization: Bearer)"); return; }
   if (!strcmp(r->method, "OPTIONS")) { send_head(r, 204, NULL, 0, "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n"); return; }
   if (!strcmp(r->method, "GET") && (!strcmp(r->path, "/health") || !strcmp(r->path, "/v1/health"))) { cJSON *j = cJSON_CreateObject(); cJSON_AddStringToObject(j, "status", "ok"); send_json(r, 200, j); cJSON_Delete(j); return; }
@@ -278,12 +287,27 @@ int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN); srand((unsigned)time(NULL));
   fprintf(stderr, "[serve] listening on http://%s:%d (model %s, context %d)\n", host, port, ALIAS, lfm_ctx_max(E));
   const int idle = getenv("LFM_IDLE_MS") ? atoi(getenv("LFM_IDLE_MS")) : 3000; int awake = 1;
+  // Browsers open spare connections and leave them silent: those wait in w[] (2 s at most) while the ones that have something to say are served.
+  const int quit = getenv("LFM_QUIT_MS") ? atoi(getenv("LFM_QUIT_MS")) : 0; double heard = now_ms();   // > 0: stop by itself after this long without any request (an open page asks every 15 s)
+  enum { NW = 64 }; struct { int fd; double t; } w[NW]; int nw = 0; double last = now_ms();
   while (!g_stop) {
-    if (awake) { struct pollfd pf = { s, POLLIN, 0 }; const int k = poll(&pf, 1, idle); if (!k) { lfm_wake(E, 0); awake = 0; } if (k <= 0) continue; }   // idle: let the NPU and the memory clock rest
-    int c = accept(s, NULL, NULL); if (c < 0) { if (errno == EINTR) continue; perror("accept"); if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK) break; usleep(100000); continue; }
-    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); { struct timeval rt = { 2, 0 }, wt = { 30, 0 }; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &rt, sizeof rt); setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &wt, sizeof wt); } req r = { 0 }; r.fd = c; const int rc = read_request(&r);
-    if (rc > 0) send_err(&r, rc, "bad request"); else if (rc == 0) { if (!awake && !strcmp(r.method, "POST")) { lfm_wake(E, 1); awake = 1; } handle(&r); }
-    free(r.body); close(c);
+    struct pollfd pf[NW + 1]; pf[0] = (struct pollfd){ s, nw < NW ? POLLIN : 0, 0 }; for (int i = 0; i < nw; ++i) pf[i + 1] = (struct pollfd){ w[i].fd, POLLIN, 0 };
+    const int n0 = nw, k = poll(pf, (nfds_t)nw + 1, nw ? 200 : awake ? idle : quit > 0 ? 1000 : -1); if (k < 0) { if (errno != EINTR) { perror("poll"); usleep(100000); } continue; }
+    if (quit > 0 && !nw && !pf[0].revents && now_ms() - heard > quit) { fprintf(stderr, "[serve] no request for %d s\n", quit / 1000); break; }
+    if (awake && now_ms() - last >= idle) { lfm_wake(E, 0); awake = 0; }   // idle: let the NPU and the memory clock rest
+    if (pf[0].revents) {
+      const int c = accept(s, NULL, NULL); if (c < 0) { if (errno != EINTR) { perror("accept"); if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK) break; usleep(100000); } }
+      else { struct timeval rt = { 2, 0 }, wt = { 30, 0 }; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &rt, sizeof rt); setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &wt, sizeof wt);
+        w[nw].fd = c; w[nw++].t = now_ms(); }
+    }
+    for (int i = 0; i < n0 && !g_stop; ++i) if (pf[i + 1].revents) {
+      req r = { 0 }; r.fd = w[i].fd; w[i].fd = -1; const int rc = read_request(&r); if (rc >= 0) heard = now_ms();
+      if (rc > 0) send_err(&r, rc, "bad request"); else if (rc == 0) { if (!strcmp(r.method, "POST")) { if (!awake) { lfm_wake(E, 1); awake = 1; } } handle(&r); if (!strcmp(r.method, "POST")) last = heard = now_ms(); }
+      free(r.body); close(r.fd);
+      if (rc == 0 && !strcmp(r.method, "POST")) for (int q = 0; q < nw; ++q) w[q].t = now_ms();   // the others could not be heard during a long answer
+    }
+    int m = 0; for (int i = 0; i < nw; ++i) { if (w[i].fd < 0) continue; if (now_ms() - w[i].t > 2000) { struct pollfd q = { w[i].fd, POLLIN, 0 }; if (poll(&q, 1, 0) <= 0) { close(w[i].fd); continue; } } w[m++] = w[i]; } nw = m;
   }
+  for (int i = 0; i < nw; ++i) close(w[i].fd);
   fprintf(stderr, "[serve] stopped\n"); return 0;
 }

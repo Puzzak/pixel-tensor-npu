@@ -5,7 +5,7 @@ A standalone C engine for [LFM2.5-8B-A1B](https://huggingface.co/LiquidAI/LFM2.5
 MoE routing, the experts as looped programs, dense layers, head); the host only embeds the token, applies RoPE and samples.
 Prompts are prefilled in batched chunks. Context past 4,096 tokens runs as 4,096-cell segments whose attention partials are
 merged on the NPU, up to 131,072 cells. `lfm_serve` is an OpenAI-compatible HTTP server (`/v1/chat/completions` with streaming
-and tool calls, `/v1/completions`, `/v1/models`) with the same chat template and thinking controls as llama-server.
+and tool calls, `/v1/models`) with the same chat template and thinking controls as llama-server, and with a [chat page](#chat-page) for the browser.
 
 The NPU programs, tokenizer and offsets are on Hugging Face:
 [xThr45hx/LFM2.5-8B-A1B-Tensor_G6](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6), folder `onecall/`, plus
@@ -59,6 +59,17 @@ sends the 47 programs of each token as one graph. Measured on 2026-12-23, same b
 - A hot phone (battery at 42 °C) slowed down to about 20 tok/s in a 2,200-token answer; at 40 °C it stayed at 28-29. The same happens with root.
 - Loading takes 45-66 s, against about 40 s with root.
 
+## Chat page
+Open `http://127.0.0.1:8102/` in the phone's browser while the server runs. The page (`webui.html`) is compiled into the server: nothing to install, nothing loaded from the internet, it works in airplane mode.
+
+- Answers appear while they are written, with Stop, Retry, Copy and tokens per second. `/clear` starts a new chat.
+- Thinking off / short / medium / long, folded away when done. Known gap: on some questions the model skips the thinking block and answers directly, or thinks inside the answer.
+- Chats, instructions, temperature and length limit are kept in the browser, not on the server.
+- With `LFM_TOKEN`, enter the token in the page's settings.
+
+`LFM_QUIT_MS=600000` stops the server 10 minutes after the last request and frees its memory. An open, visible page asks every 15 s, so it keeps the server alive. From Termux, `termux-open-url http://127.0.0.1:8102/` opens it.
+
+## Access and power
 Access: the server listens on 127.0.0.1. Programs can use it; web pages only when they are served from this phone (`http://localhost`), so a web
 site open in the browser cannot. `LFM_CORS=https://my.site` (comma list, `*` = every site) lets a web front end in, `LFM_HOSTS=name` adds host
 names, `LFM_TOKEN=secret` asks for `Authorization: Bearer secret`. Control tokens written inside user or tool text (`<|im_end|>` ...) reach the
@@ -71,6 +82,7 @@ for the whole phone, same time to the next answer (0.24 against 0.23 s).
 |---|---|
 | `engine.c`, `engine.h` | engine library: program loading, expert packing from the GGUF, decode chain, batched prefill, segmented long context, conv-state snapshots for multi-turn reuse |
 | `lfm_serve.c` | HTTP server, sampling, streaming, prompt reuse |
+| `webui.html` | the chat page, built into the server |
 | `chat.c`, `chat.h` | chat template in C (byte-identical to llama-server's rendering on 12 agent-style prompts) and the tool-call parser |
 | `tok.c`, `tok.h`, `unicode_flags.h` | byte-level BPE tokenizer (`tok.bin` from the HF assets) |
 | `pack24.c`, `pack24.h` | experimental LFM2.5-24B-A2B expert packing (not part of the 8B path; no 24B programs are published) |
