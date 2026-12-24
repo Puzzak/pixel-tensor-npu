@@ -79,7 +79,7 @@ of each token as one graph. Measured on 2026-12-23, same binary, `--ctx 32768`; 
 
 | | without root | with root |
 |---|---|---|
-| decode, short prompts | 27-30 tok/s | 30-31 tok/s |
+| decode, short prompts | 25-30 tok/s | 28-32 tok/s |
 | decode after a 5,012-token prompt | 24-27 tok/s | 28 tok/s |
 | 5,012-token prompt | 474-517 tok/s | 666-726 tok/s |
 | peak memory | 6.1-6.8 GB | 5.7 GB |
