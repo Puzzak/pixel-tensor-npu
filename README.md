@@ -1,5 +1,11 @@
 # pixel-tensor-npu — llama.cpp NPU backend + C runtime for Pixel 11 (Tensor G6) and Pixel 9 (Tensor G4)
 
+> **Looking for FreeTPU?** [freesilicon/freetpu](https://github.com/freesilicon/freetpu) is a separate, clean-room project for the same family of
+> chips (Tensor G5 and G6). It builds NPU programs from scratch and documents how the hardware works. This repo takes the other road: it runs real
+> models today (LFM2.5 8B, Bonsai 27B, Gemma 3 and more) with programs made by Google's compiler, and was worked out by reverse engineering on our
+> own phones. If you want to understand the chip, start there. If you want to talk to a model on it, start here. The projects are independent, and
+> no code or notes from this repo go into theirs.
+
 An independent C runtime for the Google Tensor G6 NPU (Pixel 11, `santafe_a0`) and the Tensor G4 NPU (Pixel 9, `g4/`), plus
 a llama.cpp (GGUF) backend on top of it.
 It loads NPU programs, packs weights into the NPU's own layouts at load time, and submits work through the NPU
