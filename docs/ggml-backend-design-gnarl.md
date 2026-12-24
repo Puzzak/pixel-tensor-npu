@@ -20,7 +20,7 @@ the phone runs llama-turbo, so check the API diff before porting.
 |---|---|
 | memory power state | must call `DarwinnApi2_InferenceRequest_SetMemoryPowerState(req, 6)`, or the GMC sits at 421 MHz (2–4× slower) |
 | **wake lock** (10-31) | must hold `CreateTpuAndMemoryWakeLock(vdev, 6, 6)` across the turn. At the old (3, 1), the clocks dropped whenever the ring drained for the CPU combine and took 1.3–1.5 ms to ramp up at every layer (~33 ms/token of stall) |
-| zero-copy weight swap | `DarwinnApi2_Graph_SetExternalParameter(graph, 1, buf)`, 0.0024 ms; in-flight requests keep their old weights |
+| zero-copy weight swap | `DarwinnApi2_Graph_SetExternalParameter(graph, 1, buf)`, 0.0024 ms; in-flight requests keep their old weights only while at most 14 calls are open (see `g6_set_param` in `core/include/npu_g6.h`) |
 | p0/p2 identical across experts | yes (same shape → one program, many p1 blobs) |
 | decode, 22 layers × 4 single-expert calls, MPS 6 + WL (6,6) | per-channel int4 **24.1 ms/tok** (~4.2 W VSYS); kb256 31.5 (4.35 W); kb128 39.0 (4.22 W); emusub bs16 72.3; ksplit Q4_0 77.1. Superseded: 63.7 / 103.8 at WL (3,1) |
 | expert-output cos vs BF16 (real routed activations) | pc-MSE 0.9875, pc-GPTQ 0.9893, kb256 0.9888, kb128 0.9899, bs16 0.9954, ksplit/Q4_0 0.9932 |

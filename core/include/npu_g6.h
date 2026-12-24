@@ -45,7 +45,11 @@ g6_buf *g6_import_fd(g6_dev *d, int fd, size_t size, int map_host);   // wrap an
 g6_buf *g6_view(g6_dev *d, g6_buf *b, size_t off, size_t size);  // window [off, off+size) of b (dup'd fd, same memory; host = b->host + off). Free with g6_view_free
 void g6_view_free(g6_buf *v);
 void g6_buf_free(g6_buf *b);                            // Buffer_Free + unmap + close
-int g6_set_param(void *graph, int idx, g6_buf *b);      // DarwinnApi2_Graph_SetExternalParameter (idx 1 = weights)
+// g6_set_param: DarwinnApi2_Graph_SetExternalParameter (idx 1 = weights). KEEP AT MOST 14 CALLS OPEN when you change weights this way:
+// the driver reads the weights when it starts a call, not when you submit it, and holds calls back from about the 17th open one on.
+// Those then run with the weights of a LATER call, without an error (measured on the G6, 2026-12-24: 8, 12, 14 open calls right, 16 and
+// 40 wrong). For longer queues bind one graph per weight buffer (g6_bind_buf): 80 open calls were right that way.
+int g6_set_param(void *graph, int idx, g6_buf *b);
 int g6_unbind(g6_dev *d, void *graph);                  // DarwinnApi2_VirtualDevice_UnregisterGraph
 void g6_drop_image(g6_prog *p);                          // monolithic program fully bound: unmap the image (driver has its copy); no more binds
 void g6_unload(g6_dev *d, g6_prog *p);                  // free a program after its graphs are unbound (monolithic: munmap)
