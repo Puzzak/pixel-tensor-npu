@@ -4,7 +4,7 @@
 > chips (Tensor G5 and G6). It builds NPU programs from scratch and documents how the hardware works. This repo takes the other road: it runs real
 > models today (LFM2.5 8B, Bonsai 27B, Gemma 3 and more) with programs made by Google's compiler, and was worked out by reverse engineering on our
 > own phones. If you want to understand the chip, start there. If you want to talk to a model on it, start here. The projects are independent, and
-> no code or notes from this repo go into theirs.
+> anything we send them follows their clean-room rules.
 
 An independent C runtime for the Google Tensor G6 NPU (Pixel 11, `santafe_a0`) and the Tensor G4 NPU (Pixel 9, `g4/`), plus
 a llama.cpp (GGUF) backend on top of it.
