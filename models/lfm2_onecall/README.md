@@ -28,17 +28,16 @@ Needles found at 17k and 65k; in a 122k prompt a needle ~12k back is found, ones
 gives the same numbers as a fresh one.
 
 ## Build and run (on the phone, in Termux)
-No root? Use the block under [Without root](#without-root) instead. With root, build and download once:
+No root? Use the blocks under [Without root](#without-root) instead. With root, build and download once (7.7 GB, use Wi-Fi; if the download breaks off, run the last line again):
 ```sh
-pkg install -y git clang make zstd curl jq
-git clone https://github.com/xThr45hx-npu/pixel-tensor-npu ~/pixel-tensor-npu
-cd ~/pixel-tensor-npu/models/lfm2_onecall
-make
-bash get_model.sh ~/lfm25          # 7.7 GB: use Wi-Fi. Run it again to resume
+pkg install -y git clang make zstd curl jq &&
+git clone https://github.com/xThr45hx-npu/pixel-tensor-npu ~/pixel-tensor-npu &&
+cd ~/pixel-tensor-npu/models/lfm2_onecall && make &&
+bash get_model.sh ~/lfm25
 ```
 Then start it, every time:
 ```sh
-cd ~/lfm25
+cd ~/lfm25 && cat model_complete &&
 su -c "cd $PWD && LFM_KERNELS=Tensor_G6_kernels G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6 \
   LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:$PREFIX/lib \
   $HOME/pixel-tensor-npu/models/lfm2_onecall/lfm_serve --port 8102 --ctx 128000 \
@@ -55,17 +54,17 @@ Device access: root, an app uid on the EdgeTPU allowlist, or **no root at all** 
 (dma-buf) at 131,072 cells.
 
 ## Without root
-For a Pixel 11 Pro XL with about 7 GB of free memory. In [Termux](https://github.com/termux/termux-app), once:
+For a Pixel 11 Pro XL with about 7 GB of free memory. In [Termux](https://github.com/termux/termux-app), once (7.7 GB, use Wi-Fi; if the download breaks off,
+run the last line again):
 ```sh
-pkg install -y git clang make zstd curl jq
-git clone https://github.com/xThr45hx-npu/pixel-tensor-npu ~/pixel-tensor-npu
-cd ~/pixel-tensor-npu/models/lfm2_onecall
-make
-bash get_model.sh ~/lfm25          # 7.7 GB: use Wi-Fi. Run it again to resume
+pkg install -y git clang make zstd curl jq &&
+git clone https://github.com/xThr45hx-npu/pixel-tensor-npu ~/pixel-tensor-npu &&
+cd ~/pixel-tensor-npu/models/lfm2_onecall && make &&
+bash get_model.sh ~/lfm25
 ```
 Then, every time:
 ```sh
-cd ~/lfm25
+cd ~/lfm25 && cat model_complete &&
 LFM_KERNELS=Tensor_G6_kernels LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:$PREFIX/lib \
   ~/pixel-tensor-npu/models/lfm2_onecall/lfm_serve --port 8102 --ctx 32768 \
   --progs onecall/progs --pf onecall/pf --assets onecall/assets \
