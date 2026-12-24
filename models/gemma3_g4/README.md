@@ -35,9 +35,9 @@ Options: `-n` max new tokens, `-t` temperature (0 = greedy, the default), `-k` t
 The G3 build of the same model goes through the same program. **It has not run on a Tensor G3 phone through this library yet:** on a Pixel 9 it gives the
 same text as the G4 build, and on a Pixel 8a (not rooted) the file itself runs with Google's LiteRT-LM. Reports are welcome, failures too.
 
-**It may not work on every Pixel 8 yet.** Google's NPU client library on the phone has a version of its own (LiteRT-LM prints it in its log as "southbound runtime version"). A Pixel 8a had
-0.14. By Google's own feature list, this library needs 0.15 for the way it shares buffers and 0.17 for naming a program inside a file. A version for older phones is planned. Until then, LiteRT-LM is the
-way to go there: see "LiteRT-LM from an adb shell" on the [model card](https://huggingface.co/litert-community/Gemma3-1B-IT-Tensor-NPU).
+**Older Pixel 8 client libraries:** Google's NPU client library on the phone has a version of its own, printed at the start (`southbound 0.14` on a Pixel 8a). Below 0.15 it cannot take buffers the usual
+way, so this program then uses AHardwareBuffers. **That should work now, but nobody has confirmed it on such a phone yet**: it was tested by forcing the old path on a Pixel 9 (`G4_SB_VERSION=0.14`), with the same
+text and speed. If it fails, LiteRT-LM is known to work there: see "LiteRT-LM from an adb shell" on the [model card](https://huggingface.co/litert-community/Gemma3-1B-IT-Tensor-NPU).
 
 In [Termux](https://github.com/termux/termux-app/releases) on the phone, with about 2 GB of free storage:
 
@@ -49,8 +49,15 @@ In [Termux](https://github.com/termux/termux-app/releases) on the phone, with ab
     python3 hf2spm.py Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G3.litertlm gemma3.spm
     ./gemma3 Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G3.litertlm gemma3.spm -v -p "What is the capital of France?"
 
-It should print `using Google's Tachyon service (no root needed)`, then the answer and the timings (`-v`). If it stops with an error, that message and the
+It should print `using Google's Tachyon service (no root needed), southbound <version>`, then the answer and the timings (`-v`). If it stops with an error, that message and the
 output of `adb logcat -d | grep -i -E "tachyon|edgetpu"` say the most.
+
+**From a computer over adb,** with the Android NDK (tested as the adb shell user on a Pixel 9, G3 and G4 file):
+
+    make CC=$NDK/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android35-clang
+    python3 hf2spm.py Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G3.litertlm gemma3.spm
+    adb push gemma3 gemma3.spm Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G3.litertlm /data/local/tmp/
+    adb shell "cd /data/local/tmp && chmod 755 gemma3 && ./gemma3 Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G3.litertlm gemma3.spm -v -p 'What is the capital of France?'"
 
 ## Speed (Pixel 9 Pro XL)
 

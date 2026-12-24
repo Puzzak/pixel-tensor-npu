@@ -13,6 +13,8 @@
 // g4_load_view works on those. Every program's contexts, inputs and outputs are the service's: use g4_alloc_uncached for big buffers the CPU only writes
 // (KV caches), or the service cleans them from the CPU cache at every run (Gemma 3: 21.3 -> 24.4 tok/s).
 // Several processes can use the NPU at the same time this way; the kernel driver allows one.
+// Phones with an older client library (southbound below 0.15, seen on a Pixel 8a) cannot register a dma-buf: buffers are then AHardwareBuffers, whose dma-buf
+// this process maps itself, so everything else stays the same. G4_SB_VERSION=0.14 forces that path for a test. Only one client works that way.
 // An app whose targetSdk is 37 or higher must declare its NPU use in the manifest, says the service.
 // LD_LIBRARY_PATH must list /system/lib64 before /vendor/lib64 (vendor first: the client cannot reach the service and aborts).
 #include <dlfcn.h>
@@ -37,6 +39,7 @@ static int (*thrGraphAssignSq)(ThrGraph *, const char *, ThrH, const char *), (*
 static int (*thrRegisterBufferWithOffset)(ThrContext *, int, void *, size_t, size_t, ThrH *), (*thrUnregisterBuffer)(ThrContext *, ThrH);
 static ThrIC *(*thrInvocationContextGet)(ThrGraph *, ThrContext *); static int (*thrInvocationContextDelete)(ThrGraph *, ThrIC *);
 static int (*thrInvocationContextAttachBuffer)(ThrIC *, ThrContext *, const char *, ThrH), (*thrInvocationContextDetachBuffer)(ThrIC *, ThrContext *, const char *, ThrH);
+static const char *(*thrGetVendorApiVersion)(void);            // may be missing: then the newest behaviour is assumed
 static int (*thrInvocationContextPrepareForInvoke)(ThrIC *, bool), (*thrInvocationContextInvokeOnce)(ThrIC *), (*thrInvocationContextWait)(ThrIC *);
 
 #define T_LANES 64                                              // invocation contexts per graph (made on demand)
@@ -45,10 +48,15 @@ static const ThrH T_NONE = ~(ThrH)0;
 struct t_cont { ThrH sq; void *mem; int refs; };                // one loaded container; mem: our bytes, needed until every graph has a context
 struct t_lane { ThrIC *ic; ThrH h[T_IO]; int64_t seq; uint64_t tag; unsigned long used; };   // seq: the run in flight, -1 = idle; tag: the helper's reply
 struct t_model { struct t_cont *c; ThrGraph *g; struct t_lane *l[T_LANES]; int nl; };
+typedef struct AHardwareBuffer AHardwareBuffer;
+typedef struct { uint32_t width, height, layers, format; uint64_t usage; uint32_t stride, rfu0; uint64_t rfu1; } t_ahb_desc;   // AHardwareBuffer_Desc
+typedef struct { int version, nfds, nints, data[]; } t_native;  // native_handle_t
+static int (*ahb_allocate)(const t_ahb_desc *, AHardwareBuffer **); static void (*ahb_release)(AHardwareBuffer *); static const t_native *(*ahb_handle)(const AHardwareBuffer *);
+struct t_ahb { ThrH h; AHardwareBuffer *a; };                   // old client libraries: the AHardwareBuffer behind a registered buffer
 struct t_win { ThrH base, h; size_t off, len; };                // a registered window of a buffer (g4_view)
 #define T_PARAMS 64
 struct t_params { uint8_t *host; size_t size; struct t_cont *c; };   // a g4_alloc_param buffer; c: its container, if it holds a compiled tflite
-struct t_dev { ThrContext *ctx; struct t_params pb[T_PARAMS]; int npb; ThrH *hs; int nh, ch; struct t_win *wn; int nw, cw;
+struct t_dev { ThrContext *ctx; struct t_params pb[T_PARAMS]; int npb; ThrH *hs; int nh, ch; struct t_win *wn; int nw, cw; struct t_ahb *ab; int nab, cab; int old;   // old: southbound below 0.15
   int sock; pid_t pid; uint64_t id;                             // a client that lives in a helper process: its socket (-1: this process), the last id given out
   int helper;                                                   // this process is a helper: a finished run is answered
   struct t_lane *fly[G4_RING]; int nfly; unsigned long clock; char en[T_IO][8]; };
@@ -144,7 +152,7 @@ static size_t t_wrap(uint8_t *dst, const uint8_t *desc, size_t ndesc, const t_po
 }
 
 // ---- device and buffers
-static int h_spawn(g4_dev *d); static int t_main_env, t_clients;
+static int h_spawn(g4_dev *d); static int t_main_env, t_clients, t_old;
 static int t_open(g4_dev *d) {
   if (t_clients) return h_spawn(d);                             // the firmware's program limit is per process: another client = another process
   const char *lp = getenv("LD_LIBRARY_PATH"), *v = lp ? strstr(lp, "/vendor/lib64") : NULL, *s = lp ? strstr(lp, "/system/lib64") : NULL;
@@ -158,16 +166,38 @@ static int t_open(g4_dev *d) {
   T(thrInvocationContextDelete) T(thrInvocationContextAttachBuffer) T(thrInvocationContextDetachBuffer) T(thrInvocationContextPrepareForInvoke)
   T(thrInvocationContextInvokeOnce) T(thrInvocationContextWait)
 #undef T
+  *(void **)&thrGetVendorApiVersion = dlsym(L, "thrGetVendorApiVersion");
   struct t_dev *t = d->t = calloc(1, sizeof *t); if (!t) return -1;
   t->sock = -1; t_clients++;
   if (t_bad(d, thrInitialize(), "thrInitialize")) return -1;
   if (!(t->ctx = thrContextCreate())) { seterr(d, "tachyon: the compute service did not answer (thrContextCreate)"); return -1; }
   for (int i = 0; i < T_IO; i++) snprintf(t->en[i], sizeof t->en[i], "%c%d", i < G4_MAX_IO ? 'i' : 'o', i % G4_MAX_IO);
   if (t_bad(d, thrVendorSetSystemAttributeStr(t->ctx, "edgetpu_use_tpu_tachyon", "1"), "edgetpu_use_tpu_tachyon")) return -1;
-  if (!getenv("G4_HELPER")) fprintf(stderr, "libnpu_g4: using Google's Tachyon service (no root needed)\n");
+  const char *sv = getenv("G4_SB_VERSION"); if (!sv) sv = thrGetVendorApiVersion ? thrGetVendorApiVersion() : NULL;
+  int major = 1, minor = 0; if (sv && sscanf(sv, "%d.%d", &major, &minor) != 2) major = 1;
+  t->old = t_old = major == 0 && minor < 15;                            // thrRegisterBuffer with a dma-buf came with 0.15
+  if (!getenv("G4_HELPER")) fprintf(stderr, "libnpu_g4: using Google's Tachyon service (no root needed), southbound %s%s\n", sv ? sv : "unknown", t->old ? ", AHardwareBuffer path" : "");
   return 0;
 }
 static int h_give(g4_dev *d, g4_buf *b);
+// A buffer the old client library accepts: an AHardwareBuffer. Its dma-buf is mapped here, so flush and invalidate work as for our own buffers.
+static int t_ahb_alloc(g4_dev *d, g4_buf *b, size_t size, int uncached, AHardwareBuffer **out) {
+  if (!ahb_allocate) {
+    void *L = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL); if (!L) L = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    if (!L) { seterr(d, "tachyon: %s", dlerror()); return -1; }
+    *(void **)&ahb_release = dlsym(L, "AHardwareBuffer_release"); *(void **)&ahb_handle = dlsym(L, "AHardwareBuffer_getNativeHandle"); *(void **)&ahb_allocate = dlsym(L, "AHardwareBuffer_allocate");
+    if (!ahb_allocate || !ahb_release || !ahb_handle) { ahb_allocate = NULL; seterr(d, "tachyon: this phone's client library is older than 0.15 and AHardwareBuffer cannot be used instead"); return -1; }
+  }
+  memset(b, 0, sizeof *b); b->fd = -1; b->tr = d->tr; size_t len = (size + 4095) & ~(size_t)4095; if (!len) len = 4096;
+  if (len > UINT32_MAX) { seterr(d, "tachyon: a buffer of %zu B is too big for this phone's client library", len); return -1; }
+  const t_ahb_desc q = { .width = (uint32_t)len, .height = 1, .layers = 1, .format = 0x21 /* BLOB */, .usage = (uncached ? 0x30 /* CPU writes often */ : 0x33 /* and reads often */) | 1u << 24 /* data buffer */ };
+  AHardwareBuffer *a = NULL; int e = ahb_allocate(&q, &a); if (e || !a) { seterr(d, "tachyon: AHardwareBuffer_allocate %zu: %d", len, e); return -1; }
+  const t_native *n = ahb_handle(a); b->fd = n && n->nfds > 0 ? fcntl(n->data[0], F_DUPFD_CLOEXEC, 3) : -1;
+  b->host = b->fd < 0 ? MAP_FAILED : mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0);
+  if (b->host == MAP_FAILED) { seterr(d, "tachyon: mapping an AHardwareBuffer: %s", strerror(errno)); if (b->fd >= 0) close(b->fd); b->host = NULL; b->fd = -1; ahb_release(a); return -1; }
+  memset(b->host, 0, len); b->size = size; b->len = len; *out = a; return 0;
+}
+static AHardwareBuffer *t_ahb_of(struct t_dev *t, ThrH h) { for (int i = 0; i < t->nab; i++) if (t->ab[i].h == h) return t->ab[i].a; return NULL; }
 static int t_buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die, int uncached) {
   (void)die;
   if (!flags && d->t->sock < 0) {                               // a params buffer: the service never sees it, its content is copied into a container
@@ -178,10 +208,14 @@ static int t_buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_
     if (d->t->npb < T_PARAMS) d->t->pb[d->t->npb++] = (struct t_params){ b->host, b->size, NULL };
     return 0;
   }
-  if (heap_alloc(d, b, size, uncached)) return -1;
+  AHardwareBuffer *a = NULL; if (d->t->old ? t_ahb_alloc(d, b, size, uncached, &a) : heap_alloc(d, b, size, uncached)) return -1;
   if (d->t->sock >= 0) return h_give(d, b);
   ThrH h; int fd = b->fd;
-  if (t_bad(d, thrRegisterBufferWithOffset(d->t->ctx, 3 /* dma-buf */, &fd, 0, b->len, &h), "thrRegisterBuffer")) { munmap(b->host, b->len); close(b->fd); b->host = NULL; b->fd = -1; return -1; }
+  if (t_bad(d, thrRegisterBufferWithOffset(d->t->ctx, a ? 1 /* AHardwareBuffer */ : 3 /* dma-buf */, a ? (void *)a : &fd, 0, b->len, &h), "thrRegisterBuffer")) { munmap(b->host, b->len); close(b->fd); if (a) ahb_release(a); b->host = NULL; b->fd = -1; return -1; }
+  if (a) {
+    struct t_dev *t = d->t; if (t->nab == t->cab) { struct t_ahb *q = realloc(t->ab, sizeof *q * (size_t)(t->cab + 256)); if (!q) return -1; t->ab = q; t->cab += 256; }
+    t->ab[t->nab++] = (struct t_ahb){ h, a };
+  }
   if (d->t->nh == d->t->ch) { ThrH *q = realloc(d->t->hs, sizeof *q * (size_t)(d->t->ch + 256)); if (q) { d->t->hs = q; d->t->ch += 256; } }
   if (d->t->nh < d->t->ch) d->t->hs[d->t->nh++] = h;            // so that g4_close can let go of them
   b->va = h; return 0;
@@ -207,6 +241,7 @@ static void t_buf_fini(g4_dev *d, g4_buf *b) {                  // detach it fro
     t_detach(d, b->va);
     for (int i = 0; i < d->t->nw; ) if (d->t->wn[i].base == b->va) { t_forget(d, d->t->wn[i].h); d->t->wn[i] = d->t->wn[--d->t->nw]; } else i++;
     thrUnregisterBuffer(d->t->ctx, b->va); for (int i = 0; i < d->t->nh; i++) if (d->t->hs[i] == b->va) { d->t->hs[i] = d->t->hs[--d->t->nh]; break; }
+    for (int i = 0; i < d->t->nab; i++) if (d->t->ab[i].h == b->va) { ahb_release(d->t->ab[i].a); d->t->ab[i] = d->t->ab[--d->t->nab]; break; }
     munmap(b->host, b->len); close(b->fd);
   } else {
     for (int i = 0; i < d->t->npb; i++) if (d->t->pb[i].host == b->host) { t_drop(d, d->t->pb[i].c); d->t->pb[i] = d->t->pb[--d->t->npb]; break; }
@@ -239,8 +274,9 @@ static int t_graph(g4_dev *d, g4_model *m, struct t_cont *c, const char *fn) {  
   for (int i = G4_MAX_IO; i < G4_MAX_IO + I->nout && !e; i++) e = thrGraphAddEdge(t->g, en[i], 1) || thrGraphConnectNodeOutput(t->g, "n", en[i]) || thrGraphSetOutputEdge(t->g, en[i]);
   if (t_bad(d, e, "graph setup") || t_bad(d, thrGraphAssignSq(t->g, "n", c->sq, fn), "thrGraphAssignSq")) return -1;
   const char *ps = getenv("G4_PSTATE"), *ms = getenv("G4_WL_MEM"); char b[8];   // the power levels of the direct path, per graph here
-  snprintf(b, sizeof b, "%d", ps ? atoi(ps) : G4_DEF_PSTATE); thrGraphAnnotateGraph(t->g, "edgetpu_device_power_state", b);
-  snprintf(b, sizeof b, "%d", ms ? atoi(ms) : G4_DEF_WL_MEM); thrGraphAnnotateGraph(t->g, "edgetpu_memory_power_state", b);
+  snprintf(b, sizeof b, "%d", ps ? atoi(ps) : G4_DEF_PSTATE); int na = thrGraphAnnotateGraph(t->g, "edgetpu_device_power_state", b);
+  snprintf(b, sizeof b, "%d", ms ? atoi(ms) : G4_DEF_WL_MEM); na |= thrGraphAnnotateGraph(t->g, "edgetpu_memory_power_state", b) << 8;
+  static int said; if (na && !said++) fprintf(stderr, "libnpu_g4: the service refused the power setting (%d, %d): the NPU may run slower\n", na & 255, na >> 8);
   if (!t_context(d, t)) return -1;                              // the first context now: the service reads the container here
   t->c = c; c->refs++; m->next = d->models; d->models = m; t_count++; return 0;
 }
@@ -315,8 +351,9 @@ static void t_close(g4_dev *d) {                                // programs, con
   for (int i = 0; i < t->npb; i++) t_drop(d, t->pb[i].c);
   for (int i = 0; i < t->nw; i++) thrUnregisterBuffer(t->ctx, t->wn[i].h);
   for (int i = 0; i < t->nh; i++) thrUnregisterBuffer(t->ctx, t->hs[i]);
+  for (int i = 0; i < t->nab; i++) ahb_release(t->ab[i].a);
   if (t->ctx) thrContextDelete(t->ctx);
-  free(t->wn); free(t->hs); free(t); d->t = NULL;
+  free(t->ab); free(t->wn); free(t->hs); free(t); d->t = NULL;
 }
 
 // ---- runs
@@ -412,6 +449,7 @@ static int64_t h_submit(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
 }
 extern char **environ;
 static int h_spawn(g4_dev *d) {
+  if (t_old) { seterr(d, "tachyon: this phone's client library (below 0.15) allows one client only"); return -1; }
   if (!t_main_env) { seterr(d, "tachyon: a second client needs a helper process, and main() did not call g4_main_env"); return -1; }
   int sv[2]; if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { seterr(d, "socketpair: %s", strerror(errno)); return -1; }
   int n = 0; while (environ[n]) n++;
@@ -483,7 +521,8 @@ static int t_view(g4_dev *d, const g4_buf *b, size_t off, size_t len, g4_buf *v)
   struct t_dev *t = d->t; *v = *b; v->host = (char *)b->host + off; v->size = v->len = len;
   for (int i = 0; i < t->nw; i++) if (t->wn[i].base == b->va && t->wn[i].off == off && t->wn[i].len == len) { v->va = t->wn[i].h; if (i) { struct t_win w = t->wn[i]; t->wn[i] = t->wn[i / 2]; t->wn[i / 2] = w; } return 0; }
   if (t->nw == t->cw) { struct t_win *q = realloc(t->wn, sizeof *q * (size_t)(t->cw + 256)); if (!q) return -1; t->wn = q; t->cw += 256; }
-  ThrH h; int fd = b->fd; if (t_bad(d, thrRegisterBufferWithOffset(t->ctx, 3, &fd, off, len, &h), "thrRegisterBuffer (window)")) return -1;
+  ThrH h; int fd = b->fd; AHardwareBuffer *a = t_ahb_of(t, b->va);
+  if (t_bad(d, thrRegisterBufferWithOffset(t->ctx, a ? 1 : 3, a ? (void *)a : &fd, off, len, &h), "thrRegisterBuffer (window)")) return -1;
   t->wn[t->nw++] = (struct t_win){ b->va, h, off, len }; v->va = h; return 0;
 }
 static const struct g4_transport tachyon_transport = { .cached = 1, .open = t_open, .buf_init = t_buf_init, .buf_fini = t_buf_fini, .wait = t_wait };
