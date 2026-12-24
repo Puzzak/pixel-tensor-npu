@@ -27,14 +27,26 @@ Needles found at 17k and 65k; in a 122k prompt a needle ~12k back is found, ones
 (the model, not the numerics). Prompt reuse is canonical: prefill chunks are cut at absolute positions, so a resumed prompt
 gives the same numbers as a fresh one.
 
-## Build and run (on the phone)
+## Build and run (on the phone, in Termux)
+No root? Use the block under [Without root](#without-root) instead. With root, build and download once:
 ```sh
-make            # needs clang and libzstd (Termux: pkg install clang zstd)
-cd /path/to/LFM2.5-8B-A1B-Tensor_G6    # the Hugging Face repo, with the GGUF
-export LFM_KERNELS=Tensor_G6_kernels G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6 LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:$PREFIX/lib
-su -c "... lfm_serve --port 8102 --progs onecall/progs --pf onecall/pf --assets onecall/assets \
-  --ctx 128000 --long-progs onecall/progsL --long-pf onecall/pfL"
+pkg install -y git clang make zstd curl jq
+git clone https://github.com/xThr45hx-npu/pixel-tensor-npu ~/pixel-tensor-npu
+cd ~/pixel-tensor-npu/models/lfm2_onecall
+make
+bash get_model.sh ~/lfm25          # 7.7 GB: use Wi-Fi. Run it again to resume
 ```
+Then start it, every time:
+```sh
+cd ~/lfm25
+su -c "cd $PWD && LFM_KERNELS=Tensor_G6_kernels G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6 \
+  LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:$PREFIX/lib \
+  $HOME/pixel-tensor-npu/models/lfm2_onecall/lfm_serve --port 8102 --ctx 128000 \
+  --progs onecall/progs --pf onecall/pf --assets onecall/assets \
+  --long-progs onecall/progsL --long-pf onecall/pfL"
+```
+When it says `listening on`, open `http://127.0.0.1:8102/` in the browser ([chat page](#chat-page)). Ctrl-C stops it.
+
 Options: `--host`, `--port`, `--alias NAME`, `--ctx N` (default 4096; larger contexts need `--long-progs` / `--long-pf`),
 `--pf none` (token-by-token prompts), `--pf-fused` (fused prefill attention programs: +~1.1 GB, a little faster below 4k
 tokens), `--reuse canonical|max`. Without `--progs` / `--pf` / `--assets` the defaults are `progsV`, `pf`, `assets`,
@@ -43,8 +55,28 @@ Device access: root, an app uid on the EdgeTPU allowlist, or **no root at all** 
 (dma-buf) at 131,072 cells.
 
 ## Without root
-Run the same command without `su`: when the NPU device cannot be opened, the engine uses Google's Tachyon service, which stock Android lets every app use, and
-sends the 47 programs of each token as one graph. Measured on 2026-12-23, same binary, `--ctx 32768`:
+For a Pixel 11 Pro XL with about 7 GB of free memory. In [Termux](https://github.com/termux/termux-app), once:
+```sh
+pkg install -y git clang make zstd curl jq
+git clone https://github.com/xThr45hx-npu/pixel-tensor-npu ~/pixel-tensor-npu
+cd ~/pixel-tensor-npu/models/lfm2_onecall
+make
+bash get_model.sh ~/lfm25          # 7.7 GB: use Wi-Fi. Run it again to resume
+```
+Then, every time:
+```sh
+cd ~/lfm25
+LFM_KERNELS=Tensor_G6_kernels LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:$PREFIX/lib \
+  ~/pixel-tensor-npu/models/lfm2_onecall/lfm_serve --port 8102 --ctx 32768 \
+  --progs onecall/progs --pf onecall/pf --assets onecall/assets \
+  --long-progs onecall/progsL --long-pf onecall/pfL
+```
+The first lines look like a crash (`INTERNAL: Failed to open device fd from EdgeTPU service`, a stack trace). **That is normal without root:** Google's library reports that the direct way is closed,
+and the next lines should say `using the Tachyon service (no root)` and `transport: Tachyon` (`direct` = it is using root access). It loads for up to a minute, then says `listening on`. Open `http://127.0.0.1:8102/` in the browser
+([chat page](#chat-page)). Ctrl-C stops it. If it does not work, please open an issue with everything it printed and your phone model.
+
+**How it works:** when the NPU device cannot be opened, the engine uses Google's Tachyon service, which stock Android lets every app use, and sends the 47 programs
+of each token as one graph. Measured on 2026-12-23, same binary, `--ctx 32768`; larger contexts have not been tried without root:
 
 | | without root | with root |
 |---|---|---|
@@ -83,6 +115,7 @@ for the whole phone, same time to the next answer (0.24 against 0.23 s).
 | `engine.c`, `engine.h` | engine library: program loading, expert packing from the GGUF, decode chain, batched prefill, segmented long context, conv-state snapshots for multi-turn reuse |
 | `lfm_serve.c` | HTTP server, sampling, streaming, prompt reuse |
 | `webui.html` | the chat page, built into the server |
+| `get_model.sh` | downloads the model files from Hugging Face, resumes, checks them |
 | `chat.c`, `chat.h` | chat template in C (byte-identical to llama-server's rendering on 12 agent-style prompts) and the tool-call parser |
 | `tok.c`, `tok.h`, `unicode_flags.h` | byte-level BPE tokenizer (`tok.bin` from the HF assets) |
 | `pack24.c`, `pack24.h` | experimental LFM2.5-24B-A2B expert packing (not part of the 8B path; no 24B programs are published) |
