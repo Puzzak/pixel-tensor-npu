@@ -281,10 +281,13 @@ int g6_start(g6_dev *d, void *r) {
 }
 void g6_discard(void *r) { if (!r) return; if (tach) { ((struct tlane *)r)->busy = 0; return; } Request_Free(r); }
 void *g6_submit(g6_dev *d, void *g, g6_buf **in, int nin, g6_buf **out, int nout) {
+  if (tach && crec) { for (int i = 0; i < nout; ++i) guard_out(out[i]); return t_record(g, in, nin, out, nout); }
   void *r = g6_prepare(d, g, in, nin, out, nout); if (!r) return NULL;
   if (g6_start(d, r)) { g6_discard(r); return NULL; }
   return r;
 }
+int g6_chain_begin(g6_dev *d) { (void)d; static int off = -1; if (off < 0) { const char *e = getenv("G6_CHAIN"); off = e && *e == '0'; } if (!tach || off || crec) return 0; crec = 1; cn = cnp = cover = 0; return 1; }
+int g6_chain_end(g6_dev *d) { (void)d; return tach && crec ? t_chain_end() : 0; }
 // G6_SPIN=1: poll Request_IsCompleted before the blocking wait (skips the sleeping thread's wake-up; keeps one core busy)
 int g6_wait(void *r) {
   if (tach) { struct tlane *l = r; int e = t_finish(l); l->busy = 0; return e; }

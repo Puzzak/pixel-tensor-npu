@@ -224,8 +224,11 @@ programs and weights for the two models above are on Hugging Face:
   ~60 GB/s, with direct access and through Tachyon alike. Before, programs with direct access got only ~11 GB/s unless they set these variables.
   Tachyon (no root) was not affected: it follows the level given to `g6_open`, and every program here uses 6.
 - **Queued runs without root:** the Tachyon service does not keep queued runs in order when one reads what an earlier one writes. Since 2026-12-23
-  libnpu_g6 waits for the earlier run itself (`tests/order_test.c`). Direct access keeps the order. Of the programs
-  here only the LFM2 one-call engine (`models/lfm2_onecall`) queues such runs; it has not been tested without root yet.
+  libnpu_g6 waits for the earlier run itself (`tests/order_test.c`). Direct access keeps the order. Independent runs
+  still overlap.
+- **A chain of programs without root:** put it between `g6_chain_begin` and `g6_chain_end`. The whole chain then goes to the service as one graph, one
+  round trip instead of one per program. 12 dependent programs: 3.2 ms instead of 11.6 (about 2 with root), 0 of 5,100 chains wrong. The LFM2 one-call engine
+  (`models/lfm2_onecall`) sends the 47 programs of a token this way: **LFM2.5-8B decodes at 27-30 tok/s without root**, 30-31 with.
   A program that waits for work should call `g6_wake(dev, 0)` when idle and `g6_wake(dev, 1)` before the next request.
   Every process takes `/data/local/tmp/.npu_lock` (flock) in `g6_open` (`G6_NOLOCK=1` opts out).
 - LLM: `G6NPU_EXPERTS=rot G6NPU_ATTN=1 G6NPU_KERNELS=<dir>/Tensor_G6_kernels llama-server -m LFM2.5-8B-A1B-Tensor_G6.gguf

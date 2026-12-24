@@ -39,8 +39,25 @@ Options: `--host`, `--port`, `--alias NAME`, `--ctx N` (default 4096; larger con
 `--pf none` (token-by-token prompts), `--pf-fused` (fused prefill attention programs: +~1.1 GB, a little faster below 4k
 tokens), `--reuse canonical|max`. Without `--progs` / `--pf` / `--assets` the defaults are `progsV`, `pf`, `assets`,
 `progsL`, `pfL` under `$LFM_ONECALL_DIR` (default: the current directory). `LFM_KERNELS` defaults to `./kernels`.
-Device access: root, or an app uid on the EdgeTPU allowlist (see the top-level README). Memory: ~6.3 GB of NPU buffers
+Device access: root, an app uid on the EdgeTPU allowlist, or **no root at all** (next section). Memory: ~6.3 GB of NPU buffers
 (dma-buf) at 131,072 cells.
+
+## Without root
+Run the same command without `su`: when the NPU device cannot be opened, the engine uses Google's Tachyon service, which stock Android lets every app use, and
+sends the 47 programs of each token as one graph. Measured on 2026-12-23, same binary, `--ctx 32768`:
+
+| | without root | with root |
+|---|---|---|
+| decode, short prompts | 27-30 tok/s | 30-31 tok/s |
+| decode after a 5,012-token prompt | 24-27 tok/s | 28 tok/s |
+| 5,012-token prompt | 474-517 tok/s | 666-726 tok/s |
+| peak memory | 6.1-6.8 GB | 5.7 GB |
+
+- **Same text:** greedy answers identical in 14 of 14 cases (12 prompts, the 5,012-token prompt, a 1,673-word story).
+- **Tested without root on a rooted phone:** a Pixel 11 Pro XL (16 GB), as a normal app user with SELinux enforcing. Not yet on a phone that was never rooted. Reports are welcome.
+- It needs about 7 GB of free memory, so a 12 GB phone is probably too small. Not tested.
+- A hot phone (battery at 42 °C) slowed down to about 20 tok/s in a 2,200-token answer; at 40 °C it stayed at 28-29. The same happens with root.
+- Loading takes 45-66 s, against about 40 s with root.
 
 Access: the server listens on 127.0.0.1. Programs can use it; web pages only when they are served from this phone (`http://localhost`), so a web
 site open in the browser cannot. `LFM_CORS=https://my.site` (comma list, `*` = every site) lets a web front end in, `LFM_HOSTS=name` adds host

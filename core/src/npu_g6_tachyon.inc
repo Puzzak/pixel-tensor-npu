@@ -403,6 +403,79 @@ hit:
   l->nin = nin; l->ne = ne; for (int i = 0; i < ne; ++i) { const g6_buf *b = i < nin ? in[i] : out[i - nin]; const char *lo = b->host ? (const char *)b->host : (const char *)b; l->m[i] = (struct tspan){ lo, lo + (b->host ? b->size : 1) }; }
   l->busy = 1; l->used = ++tclock; return l;
 }
+// ---- a chain of programs as ONE service graph (g6_chain_begin / g6_chain_end). Every run the host waits for costs a round trip through the service
+// (~0.6-0.9 ms); a graph costs one for all of its nodes. Submits between begin and end are only recorded. Memory becomes edges: a port that starts at the
+// same address as an earlier output reads that output's edge, every write makes a new edge. Overlaps no edge shows must be ordered by the edges that are
+// there, else the runs go out one by one as before. Structures are kept (a chain repeats per token), with one invocation context per set of buffers.
+#define T_CH 320
+#define T_CE 2400
+struct tcall { struct tgraph *g; int nin, nout, e0; };           // e0: first entry of its ports in cid / cbuf
+struct tcic { ThrIC *ic; ThrH *h; unsigned long used; };
+struct tchain { int n, np, ne, bad; struct tgraph **g; unsigned short *id; char (*en)[8], (*nn)[8]; ThrGraph *tg; struct tcic x[8]; int nx; struct tchain *next; };
+static struct tcall ccall[T_CH]; static g6_buf *cbuf[T_CE]; static unsigned short cid[T_CE]; static int crec, cn, cnp, cover;
+static struct tlane ctok; static struct tchain *chains;
+static const char *t_lo(const g6_buf *b) { return b->host ? (const char *)b->host : (const char *)b; }
+static size_t t_sz(const g6_buf *b) { return b->host ? b->size : 1; }
+static struct tlane *t_record(struct tgraph *g, g6_buf **in, int nin, g6_buf **out, int nout) {
+  if (g->alt) g = g->alt;
+  if (nin != g->p->nin || nout != g->p->nout) { fprintf(stderr, "[g6eng] tachyon: %s takes %d inputs / %d outputs, got %d / %d\n", g->p->dir, g->p->nin, g->p->nout, nin, nout); return NULL; }
+  if (cn == T_CH || cnp + nin + nout > T_CE) { cover = 1; return NULL; }
+  for (int i = 0; i < nin + nout; ++i) { g6_buf *b = i < nin ? in[i] : out[i - nin]; if (!b || !b->dev) { fprintf(stderr, "[g6eng] tachyon: unregistered buffer\n"); return NULL; } cbuf[cnp + i] = b; }
+  ccall[cn++] = (struct tcall){ g, nin, nout, cnp }; cnp += nin + nout; ctok.busy = 1; ctok.flying = 0; ctok.err = 0; return &ctok;
+}
+static int t_chain_ordered(int ne, const int *prod) {            // is every overlap with a write covered by a path of edges?
+  static uint64_t reach[T_CH][(T_CH + 63) / 64]; (void)ne; memset(reach, 0, sizeof reach);
+  for (int j = 0; j < cn; ++j) for (int i = 0; i < ccall[j].nin; ++i) { const int p = prod[cid[ccall[j].e0 + i]]; if (p >= 0) { for (int w = 0; w < (T_CH + 63) / 64; ++w) reach[j][w] |= reach[p][w]; reach[j][p >> 6] |= 1ull << (p & 63); } }
+  for (int j = 1; j < cn; ++j) for (int k = 0; k < j; ++k) { if (reach[j][k >> 6] >> (k & 63) & 1) continue; const struct tcall *a = &ccall[k], *b = &ccall[j];
+    for (int x = 0; x < a->nin + a->nout; ++x) for (int y = 0; y < b->nin + b->nout; ++y) if (x >= a->nin || y >= b->nin) { const g6_buf *p = cbuf[a->e0 + x], *q = cbuf[b->e0 + y];
+      if (t_lo(p) < t_lo(q) + t_sz(q) && t_lo(q) < t_lo(p) + t_sz(p)) { static int told; if (!told++) fprintf(stderr, "[g6eng] tachyon: chain: runs %d (%s) and %d (%s) share memory without an edge\n", k, a->g->p->dir, j, b->g->p->dir); return 0; } } }
+  return 1;
+}
+static int t_chain_build(struct tchain *c, const int *prod, const unsigned char *used) {
+  const double t0 = g6_now_ms(); if (!(c->tg = thrGraphCreate(tctx))) return -1;
+  c->en = malloc((size_t)c->ne * 8); c->nn = malloc((size_t)c->n * 8); int e = !c->en || !c->nn;
+  for (int i = 0; i < c->ne && !e; ++i) { snprintf(c->en[i], 8, "e%d", i); e = thrGraphAddEdge(c->tg, c->en[i], 1); }
+  for (int j = 0, at = 0; j < c->n && !e; ++j) { struct tgraph *g = c->g[j]; snprintf(c->nn[j], 8, "n%d", j); e = thrGraphAddSqNode(c->tg, c->nn[j], 2);
+    for (int i = 0; i < g->p->nin && !e; ++i) e = thrGraphConnectNodeInput(c->tg, c->nn[j], c->en[c->id[at++]]);
+    for (int i = 0; i < g->p->nout && !e; ++i) e = thrGraphConnectNodeOutput(c->tg, c->nn[j], c->en[c->id[at++]]);
+    char sig[8]; snprintf(sig, sizeof sig, "f%d", g->idx); if (!e) e = thrGraphAssignSq(c->tg, c->nn[j], g->c->sq, g->c->ng > 1 ? sig : NULL); }
+  for (int i = 0; i < c->ne && !e; ++i) e = prod[i] < 0 ? thrGraphSetInputEdge(c->tg, c->en[i]) : used[i] ? 0 : thrGraphSetOutputEdge(c->tg, c->en[i]);
+  if (!e && tps >= 0) { char v[16]; snprintf(v, sizeof v, "%d", tps); thrGraphAnnotateGraph(c->tg, "edgetpu_device_power_state", v); snprintf(v, sizeof v, "%d", tmps >= 0 ? tmps : tps); thrGraphAnnotateGraph(c->tg, "edgetpu_memory_power_state", v); }
+  if (e) fprintf(stderr, "[g6eng] tachyon: chain of %d programs refused\n", c->n); else fprintf(stderr, "[g6eng] tachyon: %d programs as one graph, %d edges, %.0f ms\n", c->n, c->ne, g6_now_ms() - t0);
+  return e ? -1 : 0;
+}
+static int t_chain_run(void) {                                   // 0 ok, 1 = failed, -1 = not possible as one graph
+  static int prod[T_CE]; static unsigned char used[T_CE]; static g6_buf *eb[T_CE]; int ne = 0;
+  for (int j = 0; j < cn; ++j) { const struct tcall *a = &ccall[j]; if (t_load(a->g->c)) return -1;
+    for (int i = 0; i < a->nin + a->nout; ++i) { g6_buf *b = cbuf[a->e0 + i]; int k = -1;
+      if (i < a->nin) for (k = ne - 1; k >= 0; --k) if (t_lo(eb[k]) == t_lo(b)) break;
+      if (k < 0) { k = ne++; prod[k] = i < a->nin ? -1 : j; used[k] = 0; eb[k] = b; }
+      if (i < a->nin) used[k] = 1; if (t_sz(b) > t_sz(eb[k])) eb[k] = b; cid[a->e0 + i] = (unsigned short)k; } }
+  struct tchain *c = chains; for (; c; c = c->next) if (c->n == cn && c->np == cnp && !memcmp(c->id, cid, (size_t)cnp * 2)) { int j = 0; while (j < cn && c->g[j] == ccall[j].g) ++j; if (j == cn) break; }
+  if (!c) { c = calloc(1, sizeof *c); c->n = cn; c->np = cnp; c->ne = ne; c->g = malloc(sizeof *c->g * (size_t)cn); c->id = malloc((size_t)cnp * 2); for (int j = 0; j < cn; ++j) c->g[j] = ccall[j].g; memcpy(c->id, cid, (size_t)cnp * 2); c->next = chains; chains = c;
+    c->bad = !t_chain_ordered(ne, prod) || t_chain_build(c, prod, used); }
+  if (c->bad) return -1;
+  struct tcic *x = NULL; int hit = 0;
+  for (int k = 0; k < c->nx && !hit; ++k) { int i = 0; while (i < ne && c->x[k].h[i] == ((struct tb *)eb[i]->dev)->h) ++i; if (i == ne) { x = &c->x[k]; hit = 1; } else if (!x || c->x[k].used < x->used) x = &c->x[k]; }
+  if (!hit) {
+    if (c->nx < 8) { ThrIC *ic = thrInvocationContextGet(c->tg, tctx); if (!ic) { if (!x) { fprintf(stderr, "[g6eng] tachyon: no invocation context for the chain\n"); c->bad = 1; return -1; } } else { x = &c->x[c->nx++]; x->ic = ic; x->h = malloc(sizeof(ThrH) * (size_t)ne); for (int i = 0; i < ne; ++i) x->h[i] = TNONE; } }
+    if (!t_chain_ordered(ne, prod)) return -1;
+    for (int i = 0; i < ne; ++i) { const ThrH h = ((struct tb *)eb[i]->dev)->h; if (x->h[i] == h) continue;
+      if (x->h[i] != TNONE) thrInvocationContextDetachBuffer(x->ic, tctx, c->en[i], x->h[i]);
+      if (tbad(thrInvocationContextAttachBuffer(x->ic, tctx, c->en[i], h), "AttachBuffer (chain)")) { x->h[i] = TNONE; c->bad = 1; return -1; } x->h[i] = h; }
+    if (tbad(thrInvocationContextPrepareForInvoke(x->ic, false), "PrepareForInvoke (chain)")) { c->bad = 1; return -1; } }
+  x->used = ++tclock; while (nfly) t_finish(tfly[0]);            // nothing else of this process in flight
+  if (tbad(thrInvocationContextInvokeOnce(x->ic), "InvokeOnce (chain)") || tbad(thrInvocationContextWait(x->ic), "Wait (chain)")) { c->bad = 1; return 1; }
+  return 0;
+}
+static int t_chain_end(void) {
+  crec = 0; if (cover) { fprintf(stderr, "[g6eng] tachyon: chain too long\n"); cover = 0; cn = cnp = 0; return 1; }
+  int r = cn ? t_chain_run() : 0;
+  if (r < 0) { static struct tlane *ls[T_CH]; int nl = 0; r = 0;   // as before: every run on its own, t_start keeps the order
+    for (int j = 0; j < cn && !r; ++j) { struct tcall *a = &ccall[j]; struct tlane *l = t_prepare(a->g, &cbuf[a->e0], a->nin, &cbuf[a->e0 + a->nin], a->nout); if (!l || t_start(l)) r = 1; if (l) ls[nl++] = l; }
+    for (int j = 0; j < nl; ++j) { r |= t_finish(ls[j]); ls[j]->busy = 0; } }
+  cn = cnp = 0; ctok.err = r; return r;
+}
 static int t_set_param(struct tgraph *g, int idx, g6_buf *b) {   // weight swap = switch to the program's graph on b's container
   if (idx != 1) { fprintf(stderr, "[g6eng] tachyon: only param 1 (weights) can be swapped\n"); return 1; }
   if (g->c->p1 == b) { g->alt = NULL; return 0; }

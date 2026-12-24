@@ -392,6 +392,7 @@ void lfm_debug_set_group(lfm_engine *e, int g) { if (g >= 1 && g <= 8) e->GC = g
 static int decode_step(lfm_engine *e, int tok, int head) {   // one token at position n_past through the 47-call chain
   g6_dev *d = e->d; const int pos = e->n_past, sg = pos / SEG, lc = pos % SEG, kb = bucket_of(e, sg ? lc : pos); void *rq[4 * NLMAX + 12 * (MAXSEG + 3)]; g6_buf *nx[NLMAX] = { 0 }; for (int l = 0; l < e->nl; ++l) if (has_conv(l)) nx[l] = cs_next(e, l); int nr = 0; float cr[64], sr[64];
   embed_row(e, tok, e->xin->host); rope_row(e, pos, cr, sr); memcpy(e->cosb->host, cr, 256); memcpy(e->sinb->host, sr, 256); __sync_synchronize();
+  g6_chain_begin(d);   /* without root the whole token goes out as one service graph */
   { g6_buf *i0[2] = { e->xin, e->cur[0] }, *o0[2] = { e->x2[0], nx[0] }; rq[nr++] = g6_submit(d, e->gr[0], i0, 2, o0, 2); }
   { g6_buf *i1[2] = { e->x2[0], e->cur[1] }, *o1[2] = { e->x2[1], nx[1] }; rq[nr++] = g6_submit(d, e->gr[1], i1, 2, o1, 2); }
   for (int l = 2; l < e->nl; ++l) {
@@ -411,6 +412,7 @@ static int decode_step(lfm_engine *e, int tok, int head) {   // one token at pos
     if (e->gc[l]) rq[nr++] = g6_submit(d, e->gc[l], ei, 1, ec, 1);
   }
   if (head) { g6_buf *fi[3] = { e->x2[e->nl - 1], e->Ev[e->nl - 1], e->wb[e->nl - 1] }, *fo[2] = { e->lg, e->nid }; rq[nr++] = g6_submit(d, e->gf, fi, 3, fo, 2); }
+  if (g6_chain_end(d)) { fprintf(stderr, "[lfm] chain failed at pos %d\n", pos); return -1; }
   for (int i = 0; i < nr; ++i) if (!rq[i] || g6_wait(rq[i])) { fprintf(stderr, "[lfm] call %d failed at pos %d\n", i, pos); return -1; }
   for (int l = 2; l < e->nl; ++l) if (is_attn(l)) { civac(e->kn[l]->host, KVH * HD * 4); civac(e->vn[l]->host, KVH * HD * 4); kv_write(e, l, e->kn[l]->host, e->vn[l]->host, pos); }
   if (lc == SEG - 1) mask_local(e, 0);                   /* the next token starts a new segment */

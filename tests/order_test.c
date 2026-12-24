@@ -29,6 +29,16 @@ int main(int c, char **v) {
       void *q[N]; double t = g6_now_ms(); for (int i = 0; i < N && !bad; ++i) { void *x = g6_submit(d, g, &b[0], 1, &o[i], 1); if (!x || g6_wait(x)) bad = 1; } ti += g6_now_ms() - t;
       t = g6_now_ms(); for (int i = 0; i < N && !bad; ++i) if (!(q[i] = g6_submit(d, g, &b[0], 1, &o[i], 1))) bad = 1; for (int i = 0; i < N && !bad; ++i) if (g6_wait(q[i])) bad = 1; tp += g6_now_ms() - t;
     }
+    // the same chain between g6_chain_begin and g6_chain_end (without root: one service graph)
+    int gw = 0; double tg = 0; for (int r = 0; r < R && !bad; ++r) {
+      for (int pass = 0; pass < 2 && !bad; ++pass) {
+        float *f = b[0]->host; for (size_t i = 0; i < n / 4; ++i) f[i] = (float)((i * (size_t)(r + 5)) % 29) / 14 - 1; g6_flush(b[0]);
+        for (int i = 1; i <= N; ++i) { memset(b[i]->host, 0x3f, n); g6_flush(b[i]); }
+        void *q[N]; double t = g6_now_ms(); if (pass) g6_chain_begin(d);
+        for (int i = 0; i < N && !bad; ++i) { q[i] = g6_submit(d, g, &b[i], 1, &b[i + 1], 1); if (!q[i] || (!pass && g6_wait(q[i]))) bad = 1; }
+        if (pass && g6_chain_end(d)) bad = 1; if (pass) for (int i = 0; i < N && !bad; ++i) if (g6_wait(q[i])) bad = 1;
+        if (pass) tg += g6_now_ms() - t; g6_invalidate(b[N]); if (!pass) memcpy(ref, b[N]->host, n); else if (memcmp(ref, b[N]->host, n)) ++gw; } }
+    printf("%s as one chain: %d of %d wrong, %.2f ms\n", nm, gw, R, tg / R);
     printf("%s, transport %d, %zu bytes: %s%d of %d chains wrong (%d with varied output) | chain of 12: waiting %.2f ms, queued %.2f | independent 12: one by one %.2f, queued %.2f\n", nm, g6_transport(d), n, bad ? "RUN FAILED, " : "", wrong, R, live, tw / R, tq / R, ti / R, tp / R); fflush(stdout); free(ref);
   }
   _Exit(0);

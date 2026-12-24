@@ -32,6 +32,9 @@ int g6_num_outputs(void *graph);                        // probes indices until 
 void *g6_submit(g6_dev *d, void *graph, g6_buf **in, int nin, g6_buf **out, int nout);   // non-blocking; NULL on error
                                                        // Queued runs keep their order, also when one reads what an earlier one writes. With Tachyon
                                                        // submit first waits for such an earlier run (the service would start both); independent runs overlap.
+int g6_chain_begin(g6_dev *d);                           // optional, for programs that run one after the other: the submits up to g6_chain_end go out together
+int g6_chain_end(g6_dev *d);                             // 0 = all of them ran (g6_wait on each request as usual). Without root they are ONE graph of the Tachyon service: one round
+                                                       // trip instead of one per program. With direct access both do nothing. One thread only. G6_CHAIN=0: off
 int g6_wait(void *req);                                 // 0 ok; frees the request (G6_SPIN=1: poll for completion first)
 int g6_wait_timing(void *req, double t[3]);             // g6_wait + vendor timing, ms: [submitted->completed, firmware, TPU work]
 void *g6_prepare(g6_dev *d, void *graph, g6_buf **in, int nin, g6_buf **out, int nout);   // build a request, not submitted (single-use)
